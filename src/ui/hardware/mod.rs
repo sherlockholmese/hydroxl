@@ -287,6 +287,25 @@ impl Workspace {
                     |d, on| d.clipboard = on,
                     cx,
                 ),
+            ))
+            .child(setting(
+                "Microphone",
+                // Capture runs through a host sound server; without one the switch
+                // is off and the row says what it needs.
+                v_flex()
+                    .gap_1()
+                    .child(self.switch(
+                        "microphone",
+                        "Microphone",
+                        d.microphone,
+                        editable && crate::backend::host_audio_backend().is_some(),
+                        |d, on| d.microphone = on,
+                        cx,
+                    ))
+                    .when(crate::backend::host_audio_backend().is_none(), |row| {
+                        row.child(caption("Needs PipeWire or PulseAudio", p))
+                    })
+                    .into_any_element(),
             ));
 
         crate::ui::primitives::Sections(Vec::new())

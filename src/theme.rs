@@ -257,11 +257,12 @@ pub mod motion {
     }
 }
 
-/// Whether the desktop asks for reduced motion. `HYDROXL_REDUCE_MOTION=1` or `0` overrides;
-/// otherwise GNOME's `enable-animations` and KDE's animation speed decide.
+/// Whether the desktop asks for reduced motion. `HYDROXL_REDUCE_MOTION=1` forces it on;
+/// any other value follows the desktop's setting. Otherwise GNOME's `enable-animations`
+/// and KDE's animation speed decide.
 pub fn reduce_motion_preference() -> bool {
-    if let Some(value) = std::env::var_os("HYDROXL_REDUCE_MOTION") {
-        return value != "0";
+    if std::env::var_os("HYDROXL_REDUCE_MOTION").is_some_and(|value| value == "1") {
+        return true;
     }
     let gnome = std::process::Command::new("gsettings")
         .args(["get", "org.gnome.desktop.interface", "enable-animations"])

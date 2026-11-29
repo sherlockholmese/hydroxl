@@ -3,12 +3,32 @@ use super::{Connection, run, run_with_input, virsh};
 use anyhow::{Context, Result, bail};
 use std::io::ErrorKind;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NetworkKind {
+    /// Guests reach the outside world through the host's uplink.
+    Nat,
+    /// Guests reach the host and each other, with no outside access.
+    HostOnly,
+    /// A pure layer-2 airgap: guests reach each other, nothing else.
+    Isolated,
+}
+
+impl NetworkKind {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Nat => "NAT",
+            Self::HostOnly => "Host-only",
+            Self::Isolated => "Isolated",
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 pub enum HostNetwork {
-    /// A libvirt network with DHCP; NAT to the host's uplink, or isolated.
+    /// A libvirt network with DHCP: NAT to the host's uplink, host-only, or isolated.
     Virtual {
         name: String,
-        nat: bool,
+        kind: NetworkKind,
         subnet: String,
     },
     /// A NetworkManager bridge that takes over a wired interface.
@@ -65,27 +85,44 @@ fn subnet(cidr: &str) -> Result<(String, String, String, String)> {
     Ok((v4(base + 1), v4(mask), v4(base + 2), v4(last - 1)))
 }
 
+/// The XML libvirt needs for a virtual network of each kind. NAT forwards to the host's
+/// uplink, host-only keeps the bridge address and DHCP, isolated is a pure layer-2 airgap.
+fn virtual_xml(name: &str, kind: NetworkKind, cidr: &str) -> Result<String> {
+    let forward = match kind {
+        NetworkKind::Nat => "<forward mode='nat'/>",
+        NetworkKind::HostOnly | NetworkKind::Isolated => "",
+    };
+    let ip = match kind {
+        NetworkKind::Isolated => {
+            // No host address and no DHCP. A subnet left over from another kind is still checked.
+            if !cidr.trim().is_empty() {
+                subnet(cidr)?;
+            }
+            String::new()
+        }
+        NetworkKind::Nat | NetworkKind::HostOnly => {
+            let (gateway, netmask, start, end) = subnet(cidr)?;
+            format!(
+                "<ip address='{gateway}' netmask='{netmask}'>\
+                 <dhcp><range start='{start}' end='{end}'/></dhcp></ip>"
+            )
+        }
+    };
+    Ok(format!("<network><name>{name}</name>{forward}<bridge stp='on' delay='0'/>{ip}</network>"))
+}
+
 pub fn create(connection: Connection, network: &HostNetwork) -> Result<()> {
     match network {
         HostNetwork::Virtual {
             name,
-            nat,
+            kind,
             subnet: cidr,
         } => {
             if connection == Connection::Session {
                 bail!("Virtual networks need the System connection. Switch in Preferences.");
             }
             valid_name(name)?;
-            let (gateway, netmask, start, end) = subnet(cidr)?;
-            let forward = if *nat {
-                "<forward mode='nat'/>"
-            } else {
-                ""
-            };
-            let xml = format!(
-                "<network><name>{name}</name>{forward}<bridge stp='on' delay='0'/>\
-                 <ip address='{gateway}' netmask='{netmask}'><dhcp><range start='{start}' end='{end}'/></dhcp></ip></network>"
-            );
+            let xml = virtual_xml(name, *kind, cidr)?;
             let existing = virsh(connection, &["net-list", "--all", "--name"])
                 .context("Could not check for existing virtual networks.")?;
             if existing.lines().any(|existing| existing == name) {
@@ -95,8 +132,13 @@ pub fn create(connection: Connection, network: &HostNetwork) -> Result<()> {
             let path = crate::files::path_text(file.path())?;
             virsh(connection, &["net-define", path])
                 .context("Could not define the virtual network. Check its name and subnet.")?;
-            virsh(connection, &["net-start", name])
-                .context("The network was created. Check its state and subnet in Libvirt before trying to start it again.")?;
+            if let Err(error) = virsh(connection, &["net-start", name]) {
+                // Hydroxl cannot manage a defined network it failed to start; free the name.
+                let _ = virsh(connection, &["net-undefine", name]);
+                return Err(error.context(
+                    "Could not start the virtual network. Check its subnet before trying again.",
+                ));
+            }
             virsh(connection, &["net-autostart", name])
                 .context("The network was started. Libvirt could not enable automatic startup.")?;
             Ok(())
@@ -175,4 +217,77 @@ fn allow_session_bridge(name: &str) -> Result<()> {
     run_with_input("pkexec", &["tee", "-a", "/etc/qemu/bridge.conf"], format!("{line}\n"))
         .context("Could not authorize the bridge through polkit.")?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_the_gateway_netmask_and_dhcp_range() {
+        assert_eq!(
+            subnet("192.168.150.0/24").unwrap(),
+            (
+                "192.168.150.1".into(),
+                "255.255.255.0".into(),
+                "192.168.150.2".into(),
+                "192.168.150.254".into()
+            )
+        );
+        assert_eq!(
+            subnet("10.0.0.0/16").unwrap(),
+            ("10.0.0.1".into(), "255.255.0.0".into(), "10.0.0.2".into(), "10.0.255.254".into())
+        );
+        for bad in [
+            "",
+            "192.168.150.0",
+            "192.168.150.0/8",
+            "192.168.150.0/30",
+            "192.168.150/24",
+            "192.168.150.0/x",
+            "300.1.1.1/24",
+        ] {
+            assert!(subnet(bad).is_err(), "{bad} should be rejected");
+        }
+    }
+
+    #[test]
+    fn writes_forward_and_dhcp_only_where_the_kind_needs_them() -> Result<()> {
+        let nat = virtual_xml("lab", NetworkKind::Nat, "192.168.150.0/24")?;
+        assert_eq!(
+            nat,
+            "<network><name>lab</name><forward mode='nat'/><bridge stp='on' delay='0'/>\
+             <ip address='192.168.150.1' netmask='255.255.255.0'>\
+             <dhcp><range start='192.168.150.2' end='192.168.150.254'/></dhcp></ip></network>"
+        );
+        let host_only = virtual_xml("lab", NetworkKind::HostOnly, "192.168.150.0/24")?;
+        assert_eq!(
+            host_only,
+            "<network><name>lab</name><bridge stp='on' delay='0'/>\
+             <ip address='192.168.150.1' netmask='255.255.255.0'>\
+             <dhcp><range start='192.168.150.2' end='192.168.150.254'/></dhcp></ip></network>"
+        );
+        let isolated = virtual_xml("lab", NetworkKind::Isolated, "")?;
+        assert_eq!(isolated, "<network><name>lab</name><bridge stp='on' delay='0'/></network>");
+        for xml in [&nat, &host_only, &isolated] {
+            assert!(roxmltree::Document::parse(xml).is_ok());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn isolated_ignores_an_empty_subnet_but_flags_a_filled_one() {
+        assert!(virtual_xml("lab", NetworkKind::Isolated, "").is_ok());
+        assert!(virtual_xml("lab", NetworkKind::Isolated, "  ").is_ok());
+        // A subnet left over from another network kind is still validated.
+        assert!(virtual_xml("lab", NetworkKind::Isolated, "10.0.0.0/24").is_ok());
+        assert!(virtual_xml("lab", NetworkKind::Isolated, "not a subnet").is_err());
+    }
+
+    #[test]
+    fn labels_each_kind() {
+        assert_eq!(NetworkKind::Nat.label(), "NAT");
+        assert_eq!(NetworkKind::HostOnly.label(), "Host-only");
+        assert_eq!(NetworkKind::Isolated.label(), "Isolated");
+    }
 }

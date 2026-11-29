@@ -89,9 +89,11 @@ pub fn create(location: PathBuf) -> FormSpec {
             (MEMORY, memory.to_owned()),
             (DISK, disk.to_owned()),
             (BOOT, firmware.to_owned()),
+            // i686 is KVM-virtualizable on an x86_64 host, as `information::architecture`
+            // already tells users; only genuinely foreign architectures emulate.
             (
                 EXEC,
-                if v[ARCH] == host {
+                if v[ARCH] == host || (host == "x86_64" && v[ARCH] == "i686") {
                     "virtualize"
                 } else {
                     "emulate"
@@ -312,6 +314,20 @@ pub fn import_path(path: PathBuf, location: PathBuf) -> FormSpec {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn i686_derives_virtualize_on_an_x86_64_host() -> Result<()> {
+        if std::env::consts::ARCH != "x86_64" {
+            return Ok(());
+        }
+        let temp = tempfile::tempdir()?;
+        let form = create(temp.path().to_path_buf());
+        let mut values: Vec<_> = form.fields.iter().map(|field| field.value.clone()).collect();
+        values[ARCH] = "i686".into();
+        let derived = form.derive.as_ref().unwrap()(&values);
+        assert!(derived.iter().any(|(index, value)| *index == EXEC && value == "virtualize"));
+        Ok(())
+    }
 
     #[test]
     fn all_registration_forms_default_to_bundled_qemu_and_submit_system() -> Result<()> {

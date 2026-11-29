@@ -24,7 +24,7 @@ fn main() -> ExitCode {
     let supervised = args.next_if(|arg| arg == crash_report::UI_ARG).is_some();
     let args: Vec<_> = args.collect();
     if args.iter().any(|a| a == "--help" || a == "-h") {
-        println!("Hydroxl\n\nUsage: hydroxl [--demo] [--import] [FILE.ova | FILE.ovf | FILE.xml]");
+        println!("Hydroxl\n\nUsage: hydroxl [--demo] [FILE.ova | FILE.ovf | FILE.xml]");
         return ExitCode::SUCCESS;
     }
     if !supervised {

@@ -316,11 +316,18 @@ impl Session {
                     for _ in 0..count {
                         self.read_rectangle(&mut s, &mut row)?;
                     }
-                    self.frame.lock().unwrap_or_else(|e| e.into_inner()).generation += 1;
+                    {
+                        let mut frame = self.frame.lock().unwrap_or_else(|e| e.into_inner());
+                        frame.generation += 1;
+                        // The viewer asks here; sampling on the reader thread keeps
+                        // the UI thread light.
+                        frame.publish_preview();
+                    }
                     self.request(true)?;
                 }
                 1 => {
-                    skip(&mut s, 3)?;
+                    // 2 bytes of padding plus the 2-byte first-colour precede the count.
+                    skip(&mut s, 4)?;
                     let n = u16_(&mut s)? as usize;
                     skip(&mut s, n * 6)?;
                 }
@@ -418,11 +425,11 @@ impl Session {
                     }
                 }
                 let mut f = self.frame.lock().unwrap_or_else(|e| e.into_inner());
-                f.cursor = (w > 0 && h > 0).then_some(Cursor {
+                f.cursor = (w > 0 && h > 0).then(|| Cursor {
                     width: w as u32,
                     height: h as u32,
-                    hot_x: x as u32,
-                    hot_y: y as u32,
+                    hot_x: x.min(w - 1) as u32,
+                    hot_y: y.min(h - 1) as u32,
                     pixels,
                 });
                 f.cursor_generation += 1;
@@ -732,6 +739,31 @@ mod tests {
         assert_eq!(f.cursor_generation, 1);
         assert_eq!(f.cursor.as_ref().unwrap().pixels, [3, 2, 1, 255]);
         assert!(f.take_damage().is_empty());
+    }
+    #[test]
+    fn colour_map_entries_are_skipped_without_desync() {
+        let (session, client, peer) = local_session(4, 3);
+        // SetColourMapEntries: 2 bytes of padding, first-colour 0, one 6-byte colour.
+        let mut message = vec![1, 0, 0, 0, 0, 0, 0, 1];
+        message.extend_from_slice(&[0; 6]);
+        message.extend(rect(0, 0, 1, 1, 0, &[1, 2, 3, 0]));
+        apply(&session, client, peer, &message);
+        let f = session.frame.lock().unwrap();
+        assert_eq!(&f.pixels[..4], &[1, 2, 3, 255]);
+    }
+    #[test]
+    fn cursor_hotspots_are_clamped_and_empty_cursors_hide() {
+        let (session, client, peer) = local_session(4, 3);
+        // 2x2 pixels plus a 2-byte mask; the hotspot (9, 9) is out of bounds.
+        apply(&session, client, peer, &rect(9, 9, 2, 2, -239, &[0; 18]));
+        let f = session.frame.lock().unwrap();
+        let cursor = f.cursor.as_ref().unwrap();
+        assert_eq!((cursor.width, cursor.height), (2, 2));
+        assert_eq!((cursor.hot_x, cursor.hot_y), (1, 1));
+        drop(f);
+        let (session, client, peer) = local_session(4, 3);
+        apply(&session, client, peer, &rect(9, 9, 0, 0, -239, &[]));
+        assert!(session.frame.lock().unwrap().cursor.is_none());
     }
     #[test]
     fn resize_replaces_damage_and_invalid_rect_is_rejected() {

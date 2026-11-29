@@ -146,7 +146,11 @@ impl NewMachine {
         if !ARCHITECTURES.iter().any(|(value, _)| *value == self.architecture) {
             bail!("Choose a supported architecture.");
         }
-        if !self.emulate && self.architecture != std::env::consts::ARCH {
+        // KVM on an x86-64 host also accelerates 32-bit x86 guests.
+        if !self.emulate
+            && self.architecture != std::env::consts::ARCH
+            && !matches!((std::env::consts::ARCH, self.architecture.as_str()), ("x86_64", "i686"))
+        {
             bail!("Choose Emulate for a different CPU architecture.");
         }
         if self.iso.as_ref().is_some_and(|iso| !iso.is_file()) {
@@ -168,3 +172,36 @@ pub const ARCHITECTURES: &[(&str, &str)] = &[
     ("ppc", "PowerPC"),
     ("ppc64", "PowerPC 64"),
 ];
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn spec(architecture: &str, emulate: bool) -> NewMachine {
+        NewMachine {
+            name: "Test machine".into(),
+            cpus: 4,
+            memory_gib: 8,
+            disk_gib: 64,
+            iso: None,
+            network_boot: false,
+            existing_disk: None,
+            location: PathBuf::from("."),
+            architecture: architecture.into(),
+            qemu_build: Default::default(),
+            os_variant: "generic".into(),
+            emulate,
+            uefi: false,
+        }
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn virtualization_covers_the_host_family_but_not_foreign_architectures() {
+        assert!(spec("x86_64", false).validate().is_ok());
+        // A 64-bit x86 host also accelerates 32-bit x86 guests.
+        assert!(spec("i686", false).validate().is_ok());
+        assert!(spec("aarch64", false).validate().is_err());
+        assert!(spec("aarch64", true).validate().is_ok());
+    }
+}

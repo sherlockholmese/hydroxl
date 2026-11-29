@@ -1,6 +1,11 @@
 use super::{Definition, archive::contained, vmdk::validate_vmdk};
+use crate::backend::MEMORY_MIB;
 use anyhow::{Context, Result, bail};
-use std::{collections::BTreeMap, fs, path::Path};
+use std::{
+    collections::{BTreeMap, HashSet},
+    fs,
+    path::Path,
+};
 fn is(node: roxmltree::Node<'_, '_>, name: &str) -> bool {
     node.is_element() && node.tag_name().name() == name
 }
@@ -83,7 +88,7 @@ pub(crate) fn parse(descriptor: &Path) -> Result<Definition> {
             _ => {}
         }
     }
-    if cpus == 0 || cpus > 256 || !(128..=33_554_432).contains(&memory) {
+    if cpus == 0 || cpus > 256 || !MEMORY_MIB.contains(&memory) {
         bail!("The appliance hardware allocation is outside supported limits.");
     }
     let references: BTreeMap<_, _> = doc
@@ -91,14 +96,19 @@ pub(crate) fn parse(descriptor: &Path) -> Result<Definition> {
         .filter(|n| is(*n, "File"))
         .filter_map(|n| Some((attr(n, "id")?.to_owned(), attr(n, "href")?.to_owned())))
         .collect();
-    let definitions: BTreeMap<_, _> = doc
+    let declared: Vec<_> = doc
         .descendants()
         .filter(|n| is(*n, "Disk"))
         .filter_map(|n| Some((attr(n, "diskId")?.to_owned(), attr(n, "fileRef")?.to_owned())))
         .collect();
+    let definitions: BTreeMap<_, _> = declared.iter().cloned().collect();
     // Respect virtual hardware attachment order. Do not import unused disks as boot disks.
     if attached.is_empty() {
-        attached.extend(definitions.keys().cloned());
+        // Fall back to the DiskSection's document order, not the map's lexicographic
+        // key order, so the first declared disk stays the boot disk.
+        let mut seen = HashSet::new();
+        attached
+            .extend(declared.into_iter().map(|(id, _)| id).filter(|id| seen.insert(id.clone())));
     }
     if attached.is_empty() {
         bail!("The appliance contains no disk images.");
@@ -145,4 +155,66 @@ pub(crate) fn parse(descriptor: &Path) -> Result<Definition> {
         uefi,
         architecture,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+
+    fn appliance(items: &str, disks: &str) -> String {
+        format!(
+            "<Envelope xmlns:ovf='http://schemas.dmtf.org/ovf/envelope/1' xmlns:rasd='http://schemas.dmtf.org/wbem/wscim/1/cim-schema/2/CIM_ResourceAllocationSettingData'>{disks}\
+<VirtualSystem ovf:id='machine'>{items}</VirtualSystem></Envelope>"
+        )
+    }
+
+    #[test]
+    fn falls_back_to_document_order_disks() -> Result<()> {
+        let folder = tempfile::tempdir()?;
+        for name in ["disk1.vmdk", "disk2.vmdk", "disk10.vmdk"] {
+            fs::write(folder.path().join(name), "# Disk DescriptorFile\n")?;
+        }
+        let descriptor = folder.path().join("machine.ovf");
+        fs::write(
+            &descriptor,
+            appliance(
+                "",
+                "<References><File ovf:id='f1' ovf:href='disk1.vmdk'/><File ovf:id='f2' ovf:href='disk2.vmdk'/><File ovf:id='f10' ovf:href='disk10.vmdk'/></References>\
+<DiskSection><Disk ovf:diskId='disk1' ovf:fileRef='f1'/><Disk ovf:diskId='disk2' ovf:fileRef='f2'/><Disk ovf:diskId='disk10' ovf:fileRef='f10'/></DiskSection>",
+            ),
+        )?;
+        let definition = parse(&descriptor)?;
+        let expected = ["disk1.vmdk", "disk2.vmdk", "disk10.vmdk"]
+            .iter()
+            .map(|name| folder.path().join(name).canonicalize())
+            .collect::<std::io::Result<Vec<_>>>()?;
+        assert_eq!(definition.disks, expected);
+        Ok(())
+    }
+
+    #[test]
+    fn rejects_memory_outside_the_supported_range() -> Result<()> {
+        let folder = tempfile::tempdir()?;
+        fs::write(folder.path().join("disk1.vmdk"), "# Disk DescriptorFile\n")?;
+        let disks = "<References><File ovf:id='f1' ovf:href='disk1.vmdk'/></References>\
+<DiskSection><Disk ovf:diskId='disk1' ovf:fileRef='f1'/></DiskSection>";
+        let memory = |quantity: &str| {
+            appliance(
+                &format!(
+                    "<Item><rasd:ResourceType>4</rasd:ResourceType>\
+<rasd:VirtualQuantity>{quantity}</rasd:VirtualQuantity>\
+<rasd:AllocationUnits>byte * 2^20</rasd:AllocationUnits></Item>"
+                ),
+                disks,
+            )
+        };
+        let descriptor = folder.path().join("machine.ovf");
+        // Two TiB is past the application-wide memory limit; 64 MiB stays importable.
+        fs::write(&descriptor, memory("2097152"))?;
+        assert!(parse(&descriptor).is_err());
+        fs::write(&descriptor, memory("64"))?;
+        parse(&descriptor)?;
+        Ok(())
+    }
 }

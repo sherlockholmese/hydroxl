@@ -198,13 +198,25 @@ impl Report {
         let mut has_core = false;
         if self.status.signal().is_some() {
             let mut core = tempfile::tempfile_in(folder)?;
-            if self
-                .coredumpctl("dump")
-                .stdout(core.try_clone()?)
-                .status()
-                .is_ok_and(|status| status.success())
-                && core.metadata()?.len() > 0
-            {
+            // systemd-coredump registers the dump shortly after the process exits,
+            // so a miss is retried briefly before reporting the core unavailable.
+            let mut dumped = false;
+            for attempt in 0..4 {
+                if attempt > 0 {
+                    std::thread::sleep(Duration::from_secs(2));
+                    core.set_len(0)?;
+                }
+                dumped = self
+                    .coredumpctl("dump")
+                    .stdout(core.try_clone()?)
+                    .status()
+                    .is_ok_and(|status| status.success())
+                    && core.metadata()?.len() > 0;
+                if dumped {
+                    break;
+                }
+            }
+            if dumped {
                 core.rewind()?;
                 archive.append_file("hydroxl.core", &mut core)?;
                 has_core = true;

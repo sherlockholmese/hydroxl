@@ -4,7 +4,7 @@ use crate::backend::{Action, Machine, State};
 use crate::display::geometry::Scaling;
 use crate::operations::Operation;
 use crate::theme::{BODY_SIZE, CAPTION_SIZE, Palette};
-use crate::ui::primitives::{MENU_MIN_WIDTH, glyph};
+use crate::ui::primitives::{MENU_MIN_WIDTH, glyph, segmented};
 use gpui_kit::assets::IconName as Glyph;
 use gpui_kit::component::menu::{DropdownMenu, PopupMenuItem};
 use gpui_kit::component::{button::*, *};
@@ -13,6 +13,9 @@ use std::{sync::mpsc, time::Duration};
 
 pub(super) const TOOLBAR_HEIGHT: f32 = 44.;
 const COMPACT_TOOLBAR_WIDTH: f32 = 480.;
+/// Segment labels for the monitor picker, one per display channel id.
+const MONITOR_LABELS: [&str; 16] =
+    ["1", "2", "3", "4", "5", "6", "7", "8", "9", "10", "11", "12", "13", "14", "15", "16"];
 
 const CTRL: u32 = 0xffe3;
 const ALT: u32 = 0xffe9;
@@ -68,7 +71,7 @@ fn scaling_icon(mode: Scaling) -> &'static str {
 }
 
 impl DisplayView {
-    fn run(&self, job: impl FnOnce(Machine) -> Job, cx: &mut Context<Self>) {
+    pub(super) fn run(&self, job: impl FnOnce(Machine) -> Job, cx: &mut Context<Self>) {
         let Some(machine) = self.machine(cx) else {
             return;
         };
@@ -209,6 +212,28 @@ impl DisplayView {
                     .item(item("Capture on click", true))
             })
             .on_open_change(track_menu)
+    }
+
+    /// Monitor picker for guests with more than one head. The shown monitor is
+    /// rendered, and receives input and resize requests. Hidden for single-monitor
+    /// guests, where the choice would be a no-op.
+    fn monitor_selector(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let session = self.session.as_ref()?;
+        let (count, selected) = session.monitors();
+        if count <= 1 || count as usize > MONITOR_LABELS.len() {
+            return None;
+        }
+        let view = cx.entity().downgrade();
+        Some(segmented(
+            "monitor",
+            &MONITOR_LABELS[..count as usize],
+            Some(selected as usize),
+            true,
+            move |index, _, cx| {
+                let _ = view.update(cx, |view, cx| view.select_monitor(index as u32, cx));
+            },
+            cx,
+        ))
     }
 
     pub(super) fn top_bar(
@@ -451,6 +476,7 @@ impl DisplayView {
             .child(div().w(px(1.)).h(px(20.)).mx_1().bg(p.border))
             .child(keys)
             .child(scaling)
+            .when_some(self.monitor_selector(cx), |toolbar, monitors| toolbar.child(monitors))
             .when(usb, |toolbar| {
                 let session = self.session.clone();
                 let attached = self.usb_attached.clone();

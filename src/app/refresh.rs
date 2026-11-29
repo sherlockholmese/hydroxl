@@ -138,6 +138,7 @@ impl Workspace {
                 cx.notify();
             }
         }
+        self.sync_bandwidth_inputs(window, cx);
         loop {
             match self.pending.as_ref().map(|pending| pending.receiver.try_recv()) {
                 Some(Ok(JobEvent::OperationFinished {

@@ -4,6 +4,7 @@ use crate::backend::{self, Connection, Machine};
 use anyhow::{Context, Result, bail, ensure};
 use std::{
     ffi::CString,
+    fs,
     os::unix::ffi::OsStrExt,
     path::{Path, PathBuf},
 };
@@ -70,6 +71,103 @@ pub(super) fn apply_share(c: Connection, machine: &Machine, share: ShareConfig) 
         // share and its memory backing in place.
         temporary_xml(&updated, |path| backend::virsh(c, &["define", path, "--validate"]).map(|_| ()))
             .context("Libvirt could not confirm the shared folder configuration. Refresh the library before retrying.")?;
+    }
+    Ok(())
+}
+
+/// A share that can receive dropped files: (mount tag, host directory, read-only).
+type DropShare = (String, String, bool);
+
+/// Copies files dragged onto the machine window into a shared folder's host directory.
+/// Nothing inside the guest or its configuration changes, so any machine state will do.
+pub(super) fn drop_files(
+    c: Connection,
+    machine: &Machine,
+    tag: Option<&str>,
+    paths: &[PathBuf],
+) -> Result<()> {
+    if paths.is_empty() {
+        bail!("Choose files to copy.");
+    }
+    let xml = backend::virsh(c, &["dumpxml", &machine.id, "--inactive"])?;
+    let doc = roxmltree::Document::parse(&xml)?;
+    let shares: Vec<DropShare> = doc
+        .descendants()
+        .filter(|n| n.has_tag_name("filesystem"))
+        .filter_map(|fs| {
+            let dir = |name| {
+                fs.children().find(|n| n.has_tag_name(name)).and_then(|n| n.attribute("dir"))
+            };
+            Some((
+                dir("target")?.to_owned(),
+                dir("source")?.to_owned(),
+                fs.children().any(|n| n.has_tag_name("readonly")),
+            ))
+        })
+        .collect();
+    let folder = chosen_share(&shares, tag)?.1.clone();
+    ensure!(Path::new(&folder).is_dir(), "The shared folder is missing from this computer.");
+    for path in paths {
+        copy_into(path, Path::new(&folder))?;
+    }
+    Ok(())
+}
+
+/// Picks the share that receives dropped files: the named one, else the first
+/// writable share. Errors name the share so a stale drop target is easy to spot.
+fn chosen_share<'a>(shares: &'a [DropShare], tag: Option<&str>) -> Result<&'a DropShare> {
+    let share = match tag {
+        Some(tag) => shares.iter().find(|(candidate, ..)| candidate == tag).with_context(|| {
+            format!("The shared folder {tag} no longer exists. Refresh the machine and try again.")
+        })?,
+        None => shares
+            .iter()
+            .find(|(_, _, readonly)| !*readonly)
+            .or_else(|| shares.first())
+            .context("Add a shared folder to drag and drop files into.")?,
+    };
+    ensure!(!share.2, "The shared folder {} is read only.", share.0);
+    Ok(share)
+}
+
+/// Copies one dropped file or folder into `destination`. Symbolic links are refused
+/// so a link cannot pull files out of the share's directory.
+fn copy_into(source: &Path, destination: &Path) -> Result<()> {
+    let metadata = fs::symlink_metadata(source)
+        .with_context(|| format!("Could not read {}.", source.display()))?;
+    if metadata.file_type().is_symlink() {
+        bail!("{} is a symbolic link and was not copied.", source.display());
+    }
+    let name = source.file_name().context("Choose a file to copy.")?;
+    let to = destination.join(name);
+    if metadata.is_dir() {
+        copy_folder(source, &to)?;
+    } else {
+        fs::copy(source, &to).with_context(|| format!("Could not copy {}.", source.display()))?;
+    }
+    Ok(())
+}
+
+/// Copies a folder tree without following links out of it.
+fn copy_folder(source: &Path, destination: &Path) -> Result<()> {
+    fs::create_dir_all(destination)
+        .with_context(|| format!("Could not create {}.", destination.display()))?;
+    for entry in
+        fs::read_dir(source).with_context(|| format!("Could not read {}.", source.display()))?
+    {
+        let entry = entry.with_context(|| format!("Could not read {}.", source.display()))?;
+        let path = entry.path();
+        let file_type =
+            entry.file_type().with_context(|| format!("Could not read {}.", path.display()))?;
+        if file_type.is_symlink() {
+            bail!("{} is a symbolic link and was not copied.", path.display());
+        }
+        let to = destination.join(entry.file_name());
+        if file_type.is_dir() {
+            copy_folder(&path, &to)?;
+        } else {
+            fs::copy(&path, &to).with_context(|| format!("Could not copy {}.", path.display()))?;
+        }
     }
     Ok(())
 }
@@ -277,6 +375,68 @@ pub(super) fn with_shared_memory(xml: &str) -> Result<Option<String>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn picks_the_share_that_receives_dropped_files() -> Result<()> {
+        let shares: Vec<DropShare> = vec![
+            ("Docs".into(), "/host/docs".into(), true),
+            ("Projects".into(), "/host/projects".into(), false),
+        ];
+        let (_, folder, _) = chosen_share(&shares, Some("Projects"))?;
+        assert_eq!(folder, "/host/projects");
+        // Without a requested tag the first writable share is used.
+        let (_, folder, _) = chosen_share(&shares, None)?;
+        assert_eq!(folder, "/host/projects");
+        assert_eq!(
+            chosen_share(&shares, Some("Gone")).unwrap_err().to_string(),
+            "The shared folder Gone no longer exists. Refresh the machine and try again."
+        );
+        assert_eq!(
+            chosen_share(&shares, Some("Docs")).unwrap_err().to_string(),
+            "The shared folder Docs is read only."
+        );
+        let all_read_only: Vec<DropShare> = vec![("Docs".into(), "/host/docs".into(), true)];
+        assert_eq!(
+            chosen_share(&all_read_only, None).unwrap_err().to_string(),
+            "The shared folder Docs is read only."
+        );
+        let empty: Vec<DropShare> = Vec::new();
+        assert_eq!(
+            chosen_share(&empty, None).unwrap_err().to_string(),
+            "Add a shared folder to drag and drop files into."
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn copies_dropped_files_and_folders_without_following_links() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let source = dir.path().join("Drop");
+        fs::create_dir_all(source.join("inner"))?;
+        fs::write(source.join("top.txt"), b"top")?;
+        fs::write(source.join("inner/leaf.txt"), b"leaf")?;
+        let into = dir.path().join("Share");
+        copy_into(&source, &into)?;
+        assert_eq!(fs::read_to_string(into.join("Drop/top.txt"))?, "top");
+        assert_eq!(fs::read_to_string(into.join("Drop/inner/leaf.txt"))?, "leaf");
+        fs::write(dir.path().join("single.txt"), b"one")?;
+        copy_into(&dir.path().join("single.txt"), &into)?;
+        assert_eq!(fs::read_to_string(into.join("single.txt"))?, "one");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+            // A link inside the tree is refused rather than followed.
+            symlink(source.join("top.txt"), source.join("inner/link.txt"))?;
+            let error = copy_into(&source, &into).unwrap_err().to_string();
+            assert!(error.contains("link.txt is a symbolic link"), "{error}");
+            // So is a dropped link itself.
+            let link = dir.path().join("link");
+            symlink(&source, &link)?;
+            let error = copy_into(&link, &into).unwrap_err().to_string();
+            assert!(error.contains("link is a symbolic link"), "{error}");
+        }
+        Ok(())
+    }
 
     #[test]
     fn maps_guest_account_to_host_and_keeps_root_in_the_subordinate_range() -> Result<()> {

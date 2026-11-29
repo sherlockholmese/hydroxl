@@ -15,6 +15,10 @@ pub(crate) fn write_atomic(destination: &Path, data: &[u8]) -> io::Result<()> {
     staged.write_all(data)?;
     staged.as_file().sync_all()?;
     staged.persist(destination)?;
+    // The rename is durable only once the directory entry is synced.
+    let parent =
+        destination.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
+    std::fs::File::open(parent)?.sync_all()?;
     Ok(())
 }
 

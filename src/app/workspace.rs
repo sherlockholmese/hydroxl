@@ -44,6 +44,7 @@ impl Workspace {
             search,
             memory_input,
             memory_invalid: false,
+            bandwidth_inputs: Default::default(),
             pending: None,
             library_error: None,
             error: preference_error,

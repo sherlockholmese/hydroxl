@@ -21,6 +21,10 @@ pub struct Workspace {
     pub(crate) search: Entity<InputState>,
     pub(crate) memory_input: Entity<InputState>,
     pub(crate) memory_invalid: bool,
+    /// Bandwidth fields for the Hardware tab's network cards, by machine id and MAC.
+    /// Made in `poll` (an input state needs its window) and read by the card rows.
+    pub(crate) bandwidth_inputs:
+        std::collections::HashMap<(String, String), (Entity<InputState>, Entity<InputState>)>,
     pub(crate) preferences: Preferences,
     pub(crate) pending: Option<Pending>,
     pub(crate) library_error: Option<String>,

@@ -53,7 +53,8 @@ pub(super) fn apply_remove(c: Connection, machine: &Machine, delete_disks: bool)
 fn deletion_plan(c: Connection, id: &str) -> Result<Vec<PathBuf>> {
     let xml = backend::virsh(c, &["dumpxml", id, "--inactive"])?;
     let root = backend::data_dir()?.canonicalize().context("Could not locate Hydroxl storage.")?;
-    let disks = owned_disks(&xml, &root)?;
+    let mut disks = owned_disks(&xml, &root)?;
+    staged_files(&xml, &mut disks);
     if disks.is_empty() {
         return Ok(disks);
     }
@@ -113,7 +114,31 @@ fn owned_disks(xml: &str, root: &Path) -> Result<Vec<PathBuf>> {
     Ok(disks.into_iter().collect())
 }
 
-fn owns_machine_folder(path: &Path, uuid: &str) -> bool {
+/// Adds files the app recorded beside the disks — the guest tools ISO a CD/DVD drive
+/// mounts is the one today — so they are deleted with the machine. Only files the
+/// ownership record names are picked up, so a disc of the user's own is kept.
+fn staged_files(xml: &str, disks: &mut Vec<PathBuf>) {
+    let Ok(doc) = roxmltree::Document::parse(xml) else {
+        return;
+    };
+    let Some(uuid) =
+        doc.root_element().children().find(|n| n.has_tag_name("uuid")).and_then(|n| n.text())
+    else {
+        return;
+    };
+    for source in
+        doc.descendants().filter(|n| n.has_tag_name("source")).filter_map(|n| n.attribute("file"))
+    {
+        let Ok(path) = Path::new(source).canonicalize() else {
+            continue;
+        };
+        if !disks.contains(&path) && path.is_file() && owns_machine_folder(&path, uuid) {
+            disks.push(path);
+        }
+    }
+}
+
+pub(super) fn owns_machine_folder(path: &Path, uuid: &str) -> bool {
     let Some(parent) = path.parent() else {
         return false;
     };
@@ -253,6 +278,44 @@ mod tests {
         assert!(owns_machine_folder(&disk, "owner"));
         assert!(!owns_machine_folder(&unrelated, "owner"));
         assert!(!owns_machine_folder(&disk, "different"));
+        Ok(())
+    }
+
+    #[test]
+    fn recorded_staged_files_follow_the_machine_into_deletion() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let folder = temp.path();
+        let disk = folder.join("disk.qcow2");
+        let tools = folder.join("virtio-win.iso");
+        fs::write(&disk, b"disk")?;
+        fs::write(&tools, b"tools")?;
+        let xml = format!(
+            "<domain><uuid>owner</uuid><devices>\
+             <disk device='disk'><source file='{}'/></disk>\
+             <disk device='cdrom'><source file='{}'/></disk>\
+             </devices></domain>",
+            disk.display(),
+            tools.display()
+        );
+        let mut disks = vec![disk.canonicalize()?];
+        // Without a record nothing beyond the disks is added.
+        staged_files(&xml, &mut disks);
+        assert_eq!(disks.len(), 1);
+        // A record naming the staged ISO pulls it into the plan.
+        crate::files::write_atomic(
+            &folder.join(backend::STORAGE_RECORD),
+            &serde_json::to_vec(&backend::OwnedStorage {
+                uuid: "owner".into(),
+                disks: vec!["disk.qcow2".into(), "virtio-win.iso".into()],
+            })?,
+        )?;
+        staged_files(&xml, &mut disks);
+        assert_eq!(disks.len(), 2);
+        assert!(disks.contains(&tools.canonicalize()?));
+        // Another machine's record does not claim the file.
+        let mut foreign: Vec<PathBuf> = Vec::new();
+        staged_files(&xml.replace("owner", "different"), &mut foreign);
+        assert!(foreign.is_empty());
         Ok(())
     }
 }

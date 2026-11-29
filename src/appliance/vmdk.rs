@@ -25,6 +25,12 @@ pub(crate) fn validate_vmdk(path: &Path, base: &Path) -> Result<()> {
         file.seek(SeekFrom::Start(offset))?;
         let mut data = vec![0u8; bytes as usize];
         file.read_exact(&mut data)?;
+        // Descriptors are NUL-padded up to the region size; anything but padding
+        // after a NUL could hide extents from this validation, so fail closed.
+        let text_end = data.iter().rposition(|&byte| byte != 0).map_or(0, |at| at + 1);
+        if data[..text_end].contains(&0) {
+            bail!("The VMDK descriptor is missing or invalid.");
+        }
         String::from_utf8_lossy(&data).into_owned()
     } else {
         if length > 2 * 1024 * 1024 {
@@ -36,6 +42,9 @@ pub(crate) fn validate_vmdk(path: &Path, base: &Path) -> Result<()> {
             .context("The appliance disk is not a supported VMDK image.")?;
         if !data.contains("Disk DescriptorFile") {
             bail!("The appliance disk is not a supported VMDK image.");
+        }
+        if data.trim_end_matches('\0').contains('\0') {
+            bail!("The VMDK descriptor is missing or invalid.");
         }
         data
     };
@@ -95,6 +104,21 @@ mod tests {
             fs::write(&path, image)?;
             validate_vmdk(&path, folder.path())?;
         }
+        Ok(())
+    }
+
+    #[test]
+    fn rejects_a_descriptor_with_content_after_its_padding() -> Result<()> {
+        let folder = tempfile::tempdir()?;
+        let path = folder.path().join("padded-disk.vmdk");
+        let mut image = [0u8; 1024];
+        image[..4].copy_from_slice(b"KDMV");
+        image[28..36].copy_from_slice(&1u64.to_le_bytes());
+        image[36..44].copy_from_slice(&1u64.to_le_bytes());
+        let descriptor = b"# Disk DescriptorFile\ncreateType=\"monolithicSparse\"\n\0\0RW 1 FLAT \"/etc/passwd\" 0\n";
+        image[512..512 + descriptor.len()].copy_from_slice(descriptor);
+        fs::write(&path, image)?;
+        assert!(validate_vmdk(&path, folder.path()).is_err());
         Ok(())
     }
 

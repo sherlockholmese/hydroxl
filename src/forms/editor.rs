@@ -85,7 +85,7 @@ impl EditorForm {
                     }
                 })
                 .collect();
-        if spec.derive.is_some() || spec.options.is_some() {
+        if spec.derive.is_some() || spec.options.is_some() || spec.visible.is_some() {
             for field in &fields {
                 match &field.control {
                     Control::Text(state) => cx
@@ -144,7 +144,7 @@ impl EditorForm {
 
     /// Applies derived proposals to fields the user has not changed, until stable.
     pub(super) fn changed(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        for _ in 0..4 {
+        for _ in 0..6 {
             let mut applied = self.refresh_options(window, cx);
             let values = self.values(cx);
             let proposals = self.derive.as_ref().map(|d| d(&values)).unwrap_or_default();
@@ -157,7 +157,13 @@ impl EditorForm {
                     continue;
                 }
                 self.set(index, &proposal, window, cx);
-                self.derived[index] = proposal;
+                // A select that does not offer the value yet drops its selection:
+                // leave the proposal pending so a later iteration can land it.
+                if self.values(cx).get(index).is_some_and(|value| *value == proposal) {
+                    self.derived[index] = proposal;
+                }
+            }
+            if self.values(cx) != values {
                 applied = true;
             }
             if !applied {
@@ -168,7 +174,7 @@ impl EditorForm {
     }
 
     /// Replaces dependent choices. Keeps the current value when still offered, otherwise
-    /// selects the first choice and records it as system-chosen.
+    /// selects the last proposed value, or the first choice, and records it as system-chosen.
     fn refresh_options(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
         let Some(options) = self.options.clone() else {
             return false;
@@ -201,7 +207,12 @@ impl EditorForm {
             let pick = if keep {
                 values[index].clone()
             } else {
-                choices.first().map(|c| c.value.clone()).unwrap_or_default()
+                // A pending proposal, or the last system value, before the first entry.
+                choices
+                    .iter()
+                    .find(|c| c.value == self.derived[index])
+                    .map(|c| c.value.clone())
+                    .unwrap_or_else(|| choices.first().map(|c| c.value.clone()).unwrap_or_default())
             };
             let state = state.clone();
             self.fields[index].spec.choices = choices.clone();
@@ -209,7 +220,9 @@ impl EditorForm {
                 s.set_items(SearchableVec::new(choices), window, cx);
                 s.set_selected_value(&pick, window, cx);
             });
-            if self.derived[index] == values[index] {
+            if !keep {
+                // A forced replacement is system-chosen even when the user had edited
+                // the field, so later proposals can update it again.
                 self.derived[index] = pick;
             }
             changed = true;
@@ -225,7 +238,9 @@ impl EditorForm {
             Control::Select(state) => {
                 state.update(cx, |s, cx| s.set_selected_value(&value.to_owned(), window, cx))
             }
-            Control::Multiline(_) => {}
+            Control::Multiline(state) => {
+                state.update(cx, |s, cx| s.set_value(value.to_owned(), window, cx))
+            }
             Control::Checkbox(checked) => *checked = value == "true",
         }
     }

@@ -1,4 +1,9 @@
-use super::{ImportSpec, archive::extract, manifest::manifest, ovf::parse};
+use super::{
+    ImportSpec,
+    archive::extract,
+    manifest::{manifest, require_coverage},
+    ovf::parse,
+};
 use crate::backend::{self, Connection};
 use crate::{files::path_text, xml::escape};
 use anyhow::{Context, Result, bail};
@@ -26,12 +31,14 @@ pub fn import(
     backend::disable_cow(&folder);
     let staging = folder.join("source");
     let mut registration_attempted = false;
+    let mut registered_name = String::new();
     let result = (|| -> Result<()> {
         let is_ovf = spec
             .path
             .extension()
             .and_then(|e| e.to_str())
             .is_some_and(|e| e.eq_ignore_ascii_case("ovf"));
+        let mut verified = Vec::new();
         let descriptor = if is_ovf {
             spec.path.canonicalize()?
         } else {
@@ -52,7 +59,7 @@ pub fn import(
             for path in files.iter().filter(|p| {
                 p.extension().and_then(|e| e.to_str()).is_some_and(|e| e.eq_ignore_ascii_case("mf"))
             }) {
-                manifest(path)?;
+                verified.extend(manifest(path)?);
             }
             (*descriptors[0]).clone()
         };
@@ -60,10 +67,18 @@ pub fn import(
         if is_ovf {
             let mf = descriptor.with_extension("mf");
             if mf.exists() {
-                manifest(&mf)?;
+                verified = manifest(&mf)?;
             }
         }
         let definition = parse(&descriptor)?;
+        // An appliance that ships no manifest imports without checksum verification;
+        // a manifest that does exist must cover the descriptor and every disk.
+        if !verified.is_empty() {
+            require_coverage(
+                &verified,
+                std::iter::once(descriptor.canonicalize()?).chain(definition.disks.iter().cloned()),
+            )?;
+        }
         let name = if spec.name.trim().is_empty() {
             definition.name.trim().to_owned()
         } else {
@@ -72,6 +87,7 @@ pub fn import(
         if name.is_empty() || name.chars().count() > 64 || name.chars().any(char::is_control) {
             bail!("Choose a name between 1 and 64 characters.");
         }
+        registered_name = name.clone();
         let names = backend::virsh(c, &["list", "--all", "--name"])?;
         if names.lines().any(|n| n == name) {
             bail!("A machine with that name already exists. Choose another name.");
@@ -180,6 +196,12 @@ pub fn import(
         let _ = fs::remove_dir_all(&folder);
     } else if result.is_ok() {
         let _ = fs::remove_dir_all(staging);
+    } else if let Ok(names) = backend::virsh(c, &["list", "--all", "--name"]) {
+        // Registration reported failure, but libvirt may still have defined the machine;
+        // remove the disks only once it confirms that no such machine exists.
+        if !names.lines().any(|n| n == registered_name) {
+            let _ = fs::remove_dir_all(&folder);
+        }
     }
     result
 }

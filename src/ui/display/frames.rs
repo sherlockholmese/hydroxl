@@ -372,19 +372,19 @@ impl DisplayView {
         {
             return;
         }
-        let mut frame = session.frame().lock().unwrap_or_else(|error| error.into_inner());
-        let generation = frame.generation;
-        if has_preview && self.last_preview.is_some_and(|(last, _)| last == generation) {
-            return;
-        }
-        let thumbnail = if self.gpu_image {
+        let (generation, thumbnail) = {
+            let mut frame = session.frame().lock().unwrap_or_else(|error| error.into_inner());
+            let generation = frame.generation;
+            if has_preview && self.last_preview.is_some_and(|(last, _)| last == generation) {
+                return;
+            }
+            // The session samples on its own thread and offers the result here; the
+            // viewer only asks again while none has arrived. A first preview waits
+            // for the next published frame instead of blocking this one.
             let thumbnail = frame.thumbnail.take();
             frame.preview_requested = thumbnail.is_none();
-            thumbnail
-        } else {
-            crate::display::thumbnail::sample(frame.width, frame.height, &frame.pixels)
+            (generation, thumbnail)
         };
-        drop(frame);
         let Some(thumbnail) = thumbnail else {
             return;
         };

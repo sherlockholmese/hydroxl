@@ -154,10 +154,12 @@ impl Workspace {
         let busy = self.busy();
         let editable = machine.can_edit();
         let weak = cx.entity().downgrade();
+        let shown: Vec<&Device> =
+            self.details.devices.iter().filter(|d| kinds.contains(&d.kind.as_str())).collect();
+        // Rows that show the same file name need their folders to tell them apart.
+        let names: Vec<&str> = shown.iter().map(|device| row_name(&device.source)).collect();
         let mut rows = Vec::new();
-        for (index, device) in
-            self.details.devices.iter().filter(|d| kinds.contains(&d.kind.as_str())).enumerate()
-        {
+        for (index, device) in shown.iter().copied().enumerate() {
             let d = device.clone();
             let m = machine.clone();
             let weak = weak.clone();
@@ -207,6 +209,22 @@ impl Workspace {
             } else {
                 device.source.clone()
             };
+            // The caption names the row: label and target, the format a disk carries,
+            // then the folder when this list shows the same file name twice.
+            let repeated = names.iter().filter(|name| name == &&names[index]).count() > 1;
+            let mut caption_text = if device.target.is_empty() {
+                device.label.clone()
+            } else {
+                format!("{} {}", device.label, device.target)
+            };
+            if device.kind == "disk"
+                && let Some(format) = device.format.as_deref()
+            {
+                caption_text = format!("{caption_text} · {format}");
+            }
+            if repeated && let Some(folder) = folder_name(&device.source) {
+                caption_text = format!("{caption_text} · {folder}");
+            }
             rows.push(
                 h_flex()
                     .gap_3()
@@ -229,17 +247,7 @@ impl Workspace {
                                         )
                                     }),
                             )
-                            .child(
-                                caption(
-                                    if device.target.is_empty() {
-                                        device.label.clone()
-                                    } else {
-                                        format!("{} {}", device.label, device.target)
-                                    },
-                                    p,
-                                )
-                                .truncate(),
-                            ),
+                            .child(caption(caption_text, p).truncate()),
                     )
                     .child(menu)
                     .into_any_element(),
@@ -269,5 +277,36 @@ pub(crate) fn human_bytes(bytes: u64) -> String {
         format!("{} GiB", gib(bytes))
     } else {
         format!("{} MiB", bytes >> 20)
+    }
+}
+
+/// The name a device row shows for its source: the file name, or the whole value.
+fn row_name(source: &str) -> &str {
+    std::path::Path::new(source).file_name().and_then(|name| name.to_str()).unwrap_or(source)
+}
+
+/// The folder a source sits in, for telling same-named files apart.
+fn folder_name(source: &str) -> Option<&str> {
+    std::path::Path::new(source)
+        .parent()
+        .and_then(std::path::Path::file_name)
+        .and_then(std::ffi::OsStr::to_str)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{folder_name, row_name};
+
+    #[test]
+    fn a_row_shows_the_file_name_and_the_folder_it_sits_in() {
+        assert_eq!(row_name("/home/user/win11/disk.qcow2"), "disk.qcow2");
+        assert_eq!(row_name("disk.qcow2"), "disk.qcow2");
+        // Sources that are not paths stay whole, like an empty drive's "Empty".
+        assert_eq!(row_name("Empty"), "Empty");
+        assert_eq!(row_name(""), "");
+        assert_eq!(folder_name("/home/user/win11/disk.qcow2"), Some("win11"));
+        // No folder to name: nothing to disambiguate with.
+        assert_eq!(folder_name("disk.qcow2"), None);
+        assert_eq!(folder_name("Empty"), None);
     }
 }

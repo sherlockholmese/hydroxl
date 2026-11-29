@@ -1,6 +1,7 @@
 //! Platform devices UTM exposes as settings: TPM, USB, tablet, balloon, RNG,
 //! Hyper-V enlightenments, clock, network cards, disk interfaces and serial ports.
 use super::support::{attach, editable, esc};
+use super::types::NicChange;
 use crate::backend::{self, Connection, Machine};
 use anyhow::{Context, Result, bail};
 use std::ops::Range;
@@ -15,18 +16,6 @@ pub struct Platform {
     pub rng: bool,
     pub hyperv: bool,
     pub localtime: bool,
-}
-
-#[derive(Clone, Debug, PartialEq)]
-pub struct NicChange {
-    pub mac: String,
-    /// `user`, `network` or `bridge`.
-    pub kind: String,
-    /// Network or bridge name; empty for user mode.
-    pub source: String,
-    pub model: String,
-    pub new_mac: String,
-    pub isolated: bool,
 }
 
 /// The enlightenments virt-install picks for current Windows. Without `synic`/`stimer`
@@ -178,8 +167,36 @@ pub(super) fn apply_nic(c: Connection, machine: &Machine, nic: NicChange) -> Res
     }
     let id = machine.id.as_str();
     editable(c, id)?;
-    let mut xml = backend::virsh(c, &["dumpxml", id, "--inactive"])?;
-    let doc = roxmltree::Document::parse(&xml)?;
+    let xml = backend::virsh(c, &["dumpxml", id, "--inactive"])?;
+    let updated = update_nic(&xml, &nic)?;
+    backend::define_xml(c, &updated)
+}
+
+/// libvirt measures interface bandwidth in KiB/s. Zero keeps a direction unlimited.
+fn bandwidth_xml(bandwidth: Option<(u64, u64)>) -> Result<String> {
+    let Some((inbound, outbound)) = bandwidth else {
+        return Ok(String::new());
+    };
+    let side = |mib: u64, direction: &str| -> Result<String> {
+        mib.checked_mul(1024)
+            .map(|average| format!("<{direction} average='{average}'/>"))
+            .with_context(|| format!("Choose a smaller {direction} bandwidth limit."))
+    };
+    let inbound = (inbound > 0).then(|| side(inbound, "inbound")).transpose()?;
+    let outbound = (outbound > 0).then(|| side(outbound, "outbound")).transpose()?;
+    match (inbound.as_deref(), outbound.as_deref()) {
+        (None, None) => Ok(String::new()),
+        _ => Ok(format!(
+            "<bandwidth>{}{}</bandwidth>",
+            inbound.unwrap_or_default(),
+            outbound.unwrap_or_default()
+        )),
+    }
+}
+
+/// The domain XML with the network card rewritten. Pure, so it can be tested without libvirt.
+fn update_nic(xml: &str, nic: &NicChange) -> Result<String> {
+    let doc = roxmltree::Document::parse(xml)?;
     let iface = doc
         .descendants()
         .find(|n| {
@@ -205,7 +222,9 @@ pub(super) fn apply_nic(c: Connection, machine: &Machine, nic: NicChange) -> Res
         .children()
         .filter(|c| {
             c.is_element()
-                && !["mac", "model", "port", "address", "source"].iter().any(|t| c.has_tag_name(*t))
+                && !["mac", "model", "port", "address", "source", "bandwidth"]
+                    .iter()
+                    .any(|t| c.has_tag_name(*t))
                 && (kind == "user" || !user_only(c))
         })
         .map(|c| &xml[c.range()])
@@ -216,14 +235,14 @@ pub(super) fn apply_nic(c: Connection, machine: &Machine, nic: NicChange) -> Res
         ""
     };
     let replacement = format!(
-        "<interface type='{kind}'><mac address='{}'/>{source}<model type='{}'/>{isolated}{keep}</interface>",
+        "<interface type='{kind}'><mac address='{}'/>{source}<model type='{}'/>{bandwidth}{isolated}{keep}</interface>",
         esc(&nic.new_mac),
-        nic.model
+        nic.model,
+        bandwidth = bandwidth_xml(nic.bandwidth)?
     );
-    let range = iface.range();
-    drop(doc);
-    xml.replace_range(range, &replacement);
-    backend::define_xml(c, &xml)
+    let mut updated = xml.to_owned();
+    updated.replace_range(iface.range(), &replacement);
+    Ok(updated)
 }
 
 /// Adds a serial port: a pseudo-terminal, or a TCP server bound to localhost.
@@ -235,7 +254,19 @@ pub(super) fn apply_add_serial(
 ) -> Result<()> {
     let xml = backend::virsh(c, &["dumpxml", &machine.id, "--inactive"])?;
     let doc = roxmltree::Document::parse(&xml)?;
-    let index = doc.descendants().filter(|n| n.has_tag_name("serial")).count();
+    // Existing target ports may have gaps; count() would collide with one of them.
+    let used: Vec<u16> = doc
+        .descendants()
+        .filter(|n| n.has_tag_name("serial"))
+        .filter_map(|n| {
+            n.children()
+                .find(|c| c.has_tag_name("target"))
+                .and_then(|c| c.attribute("port"))
+                .and_then(|port| port.parse().ok())
+        })
+        .collect();
+    let index =
+        (0..).find(|port| !used.contains(port)).context("No free serial port is available.")?;
     let device = match kind.as_str() {
         "pty" => format!("<serial type='pty'><target port='{index}'/></serial>"),
         "tcp" => {
@@ -312,4 +343,71 @@ pub fn read_log(c: Connection, machine: &Machine, limit: u64) -> Result<String> 
 
 pub(super) fn apply_open_log(c: Connection, machine: &Machine) -> Result<()> {
     open_path(&log_path(c, machine)?)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const NIC: &str = "<domain><devices><interface type='user'>\
+        <mac address='52:54:00:12:34:56'/><model type='e1000'/>\
+        <bandwidth><inbound average='128'/></bandwidth><address type='pci' slot='0x03'/>\
+        </interface></devices></domain>";
+
+    fn nic(bandwidth: Option<(u64, u64)>) -> NicChange {
+        NicChange {
+            mac: "52:54:00:12:34:56".into(),
+            kind: "user".into(),
+            source: String::new(),
+            model: "virtio".into(),
+            new_mac: "52:54:00:aa:bb:cc".into(),
+            isolated: false,
+            bandwidth,
+        }
+    }
+
+    #[test]
+    fn applies_and_removes_bandwidth_limits() -> Result<()> {
+        let both = update_nic(NIC, &nic(Some((1024, 2048))))?;
+        assert!(both.contains(
+            "<bandwidth><inbound average='1048576'/>\
+             <outbound average='2097152'/></bandwidth>"
+        ));
+        let one_sided = update_nic(NIC, &nic(Some((0, 512))))?;
+        assert_eq!(
+            one_sided.match_indices("<bandwidth>").count(),
+            1,
+            "the pre-existing limit must be replaced, not duplicated: {one_sided}"
+        );
+        assert!(one_sided.contains("<bandwidth><outbound average='524288'/></bandwidth>"));
+        assert!(!one_sided.contains("average='128'"), "the old limit must go: {one_sided}");
+        for none in [None, Some((0, 0))] {
+            let updated = update_nic(NIC, &nic(none))?;
+            assert!(!updated.contains("<bandwidth"), "no limit expected: {updated}");
+            assert!(updated.contains("<mac address='52:54:00:aa:bb:cc'/>"));
+            assert!(updated.contains("<model type='virtio'/>"));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_bridge_drops_user_only_devices_and_the_missing_card_is_reported() -> Result<()> {
+        let mut change = nic(None);
+        change.kind = "bridge".into();
+        change.source = "br0".into();
+        let updated = update_nic(
+            "<domain><devices><interface type='user'>\
+             <mac address='52:54:00:12:34:56'/><model type='e1000'/>\
+             <backend type='passt'/><portForward proto='tcp' address='127.0.0.1'>\
+             <range start='2222' to='22'/></portForward></interface></devices></domain>",
+            &change,
+        )?;
+        assert!(updated.contains("<source bridge='br0'/>"));
+        assert!(!updated.contains("portForward"), "a bridge cannot forward ports: {updated}");
+        assert!(!update_nic(NIC, &nic(None))?.contains("slot='0x03'"));
+        let gone = "<domain><devices><interface type='user'>\
+             <mac address='52:54:00:ff:ff:ff'/></interface></devices></domain>";
+        assert!(update_nic(gone, &nic(None)).is_err());
+        Ok(())
+    }
 }

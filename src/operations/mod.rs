@@ -27,9 +27,9 @@ use anyhow::Result;
 pub use architecture::available as available_architectures;
 pub use guest::{GuestOs, GuestSetup, ShareDriver, WINDOWS_COMMAND, linux_command};
 pub use inspect::{details, has_agent_channel};
-pub use platform::{NicChange, Platform, log_path, open_path, random_mac, read_log};
+pub use platform::{Platform, log_path, open_path, random_mac, read_log};
 pub use sharing::{ShareConfig, ShareOwnership};
-pub use types::{Details, Device, DisplaySettings, Operation, Snapshot};
+pub use types::{Details, Device, DisplaySettings, NicChange, Operation, Snapshot};
 pub use usb::host_usb;
 pub(crate) use usb::toggle_live_usb;
 pub fn execute(
@@ -150,6 +150,10 @@ pub fn execute(
             source,
         } => networking::apply_network(c, machine, mode, source),
         Operation::Share(share) => sharing::apply_share(c, machine, share),
+        Operation::DropFiles {
+            tag,
+            paths,
+        } => sharing::drop_files(c, machine, tag.as_deref(), &paths),
         Operation::Architecture(arch) => architecture::apply(c, machine, arch),
         Operation::OperatingSystem(uri) => metadata::apply_operating_system(c, machine, uri),
         Operation::Guest(setup) => guest::apply_setup(c, machine, setup),

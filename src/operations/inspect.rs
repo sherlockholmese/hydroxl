@@ -1,40 +1,79 @@
-use super::capture::screenshot;
+use super::capture::preview;
 use super::snapshots::snapshot_labels;
-use super::support::stamp;
 use super::{Details, Device, Snapshot};
 use crate::backend::{self, Connection, State};
 use anyhow::{Context, Result};
+use std::{
+    path::{Path, PathBuf},
+    time::{Duration, SystemTime},
+};
+
+/// Disks and CD/DVD drives, with the image format each drive is configured for.
+fn disk_devices(xml: &str, doc: &roxmltree::Document) -> Vec<Device> {
+    doc.descendants()
+        .filter(|n| n.has_tag_name("disk"))
+        .map(|n| {
+            let kind = n.attribute("device").unwrap_or("disk");
+            let target = n
+                .children()
+                .find(|c| c.has_tag_name("target"))
+                .and_then(|c| c.attribute("dev"))
+                .unwrap_or("");
+            let source = n
+                .children()
+                .find(|c| c.has_tag_name("source"))
+                .and_then(|c| c.attribute("file").or_else(|| c.attribute("dev")))
+                .unwrap_or("Empty");
+            let format = n
+                .children()
+                .find(|c| c.has_tag_name("driver"))
+                .and_then(|c| c.attribute("type"))
+                .map(str::to_owned);
+            Device {
+                label: if kind == "cdrom" {
+                    "CD/DVD"
+                } else {
+                    "Disk"
+                }
+                .into(),
+                kind: kind.into(),
+                target: target.into(),
+                source: source.into(),
+                format,
+                xml: xml[n.range()].to_owned(),
+            }
+        })
+        .collect()
+}
+
+/// One preview file per machine, overwritten by each capture, so refreshes never
+/// litter the temporary folder.
+fn preview_path(id: &str) -> PathBuf {
+    let clean: String = id.chars().filter(|c| c.is_ascii_hexdigit() || *c == '-').collect();
+    std::env::temp_dir().join(format!("hydroxl-preview-{}-{clean}.png", std::process::id()))
+}
+
+/// How long a captured preview serves before the next refresh takes a new one.
+const PREVIEW_SECONDS: u64 = 30;
+
+/// Reuses the preview while it is recent, so a details view that refreshes every few
+/// seconds does not pay for a full-screen screendump on each pass. A preview that
+/// vanished before this check is simply captured again.
+fn preview_fresh(path: &Path) -> bool {
+    std::fs::metadata(path).and_then(|metadata| metadata.modified()).ok().is_some_and(fresh)
+}
+
+/// A capture from the last 30 seconds is recent enough; one stamped in the future is
+/// clock skew, not a stale preview.
+fn fresh(captured: SystemTime) -> bool {
+    captured.elapsed().map_or(true, |age| age <= Duration::from_secs(PREVIEW_SECONDS))
+}
 
 pub fn details(c: Connection, id: &str) -> Result<Details> {
     let xml = backend::virsh(c, &["dumpxml", id])?;
     let doc = roxmltree::Document::parse(&xml)
         .context("Could not read the machine configuration XML.")?;
-    let mut devices = Vec::new();
-    for n in doc.descendants().filter(|n| n.has_tag_name("disk")) {
-        let kind = n.attribute("device").unwrap_or("disk");
-        let target = n
-            .children()
-            .find(|c| c.has_tag_name("target"))
-            .and_then(|c| c.attribute("dev"))
-            .unwrap_or("");
-        let source = n
-            .children()
-            .find(|c| c.has_tag_name("source"))
-            .and_then(|c| c.attribute("file").or_else(|| c.attribute("dev")))
-            .unwrap_or("Empty");
-        devices.push(Device {
-            label: if kind == "cdrom" {
-                "CD/DVD"
-            } else {
-                "Disk"
-            }
-            .into(),
-            kind: kind.into(),
-            target: target.into(),
-            source: source.into(),
-            xml: xml[n.range()].to_owned(),
-        });
-    }
+    let mut devices = disk_devices(&xml, &doc);
     for n in doc.descendants().filter(|n| n.has_tag_name("filesystem")) {
         let tag = n
             .children()
@@ -49,6 +88,7 @@ pub fn details(c: Connection, id: &str) -> Result<Details> {
         devices.push(Device {
             label: "Shared folder".into(),
             kind: "share".into(),
+            format: None,
             target: tag.into(),
             source: source.into(),
             xml: xml[n.range()].to_owned(),
@@ -68,6 +108,7 @@ pub fn details(c: Connection, id: &str) -> Result<Details> {
         devices.push(Device {
             label: "Network".into(),
             kind: "network".into(),
+            format: None,
             target: mac.into(),
             source: source.to_owned(),
             xml: xml[n.range()].to_owned(),
@@ -83,6 +124,7 @@ pub fn details(c: Connection, id: &str) -> Result<Details> {
         devices.push(Device {
             label: "USB".into(),
             kind: "usb".into(),
+            format: None,
             target: format!("Bus {bus}"),
             source: format!("Device {device}"),
             xml: xml[n.range()].to_owned(),
@@ -98,6 +140,7 @@ pub fn details(c: Connection, id: &str) -> Result<Details> {
         devices.push(Device {
             label: "Port forward".into(),
             kind: "forward".into(),
+            format: None,
             target: format!("{protocol} {host}:{start}"),
             source: format!("Guest port {guest}"),
             xml: xml[node.range()].into(),
@@ -191,12 +234,10 @@ pub fn details(c: Connection, id: &str) -> Result<Details> {
                 })
         });
     let preview = if running && can_screendump {
-        let path = std::env::temp_dir().join(format!(
-            "hydroxl-preview-{}-{}.png",
-            std::process::id(),
-            stamp()
-        ));
-        if screenshot(c, id, &path).is_ok() {
+        // The fixed name reuses a recent capture; an error just falls back to
+        // showing no preview until the next refresh.
+        let path = preview_path(id);
+        if preview_fresh(&path) || preview(c, id, &path).is_ok() {
             Some(path)
         } else {
             None
@@ -281,12 +322,52 @@ fn host_bridges() -> Vec<String> {
 
 #[cfg(test)]
 mod tests {
-    use super::snapshot_state_label;
+    use super::*;
 
     #[test]
     fn labels_libvirt_snapshot_states() {
         assert_eq!(snapshot_state_label("shutoff"), "Powered off");
         assert_eq!(snapshot_state_label("disk-snapshot"), "Disk only");
         assert_eq!(snapshot_state_label("running"), "Running");
+    }
+
+    #[test]
+    fn disk_devices_carry_the_configured_format() -> Result<()> {
+        let xml = "<domain><devices>\
+            <disk type='file' device='disk'><driver name='qemu' type='qcow2'/>\
+            <source file='/d.qcow2'/><target dev='vda'/></disk>\
+            <disk type='file' device='cdrom'><driver type='raw'/>\
+            <source file='/i.iso'/><target dev='sda'/></disk>\
+            <disk type='file' device='disk'><source file='/n.qcow2'/><target dev='vdb'/></disk>\
+            </devices></domain>";
+        let devices = disk_devices(xml, &roxmltree::Document::parse(xml)?);
+        assert_eq!(devices[0].target, "vda");
+        assert_eq!(devices[0].format.as_deref(), Some("qcow2"));
+        assert_eq!(devices[1].label, "CD/DVD");
+        assert_eq!(devices[1].format.as_deref(), Some("raw"));
+        assert_eq!(devices[2].format, None);
+        Ok(())
+    }
+
+    #[test]
+    fn names_one_preview_file_per_machine() {
+        let name =
+            preview_path("0f7e-E7b1 90x/").file_name().unwrap().to_string_lossy().into_owned();
+        assert!(name.starts_with("hydroxl-preview-"), "{name}");
+        assert!(name.ends_with("-0f7e-E7b190.png"), "{name}");
+    }
+
+    #[test]
+    fn reuses_only_a_recent_preview() {
+        let now = SystemTime::now();
+        assert!(fresh(now));
+        // Well inside the window; the exact boundary drifts past 30 s while the test runs.
+        assert!(fresh(now - Duration::from_secs(29)));
+        assert!(!fresh(now - Duration::from_secs(31)));
+        assert!(fresh(now + Duration::from_secs(5)), "skewed clocks are not stale previews");
+        // A preview that vanished between the freshness check and the read is captured again.
+        assert!(!preview_fresh(std::path::Path::new("/nonexistent-hydroxl-preview.png")));
+        let file = tempfile::NamedTempFile::new().unwrap();
+        assert!(preview_fresh(file.path()));
     }
 }

@@ -98,12 +98,16 @@ impl DisplayView {
             }
         }
 
+        // Older agents can leave a D-Bus request pending until QEMU's five-second timeout.
+        let copy_timeout = if matches!(session, Session::Dbus(_)) {
+            DBUS_CLIPBOARD_TIMEOUT
+        } else {
+            CLIPBOARD_TIMEOUT
+        };
         if let Some(read) = &self.clipboard_read {
             let error = match read.receiver.try_recv() {
                 Ok(result) => Some(result.err()),
-                Err(mpsc::TryRecvError::Empty) if read.started.elapsed() < CLIPBOARD_TIMEOUT => {
-                    None
-                }
+                Err(mpsc::TryRecvError::Empty) if read.started.elapsed() < copy_timeout => None,
                 Err(_) => Some(Some(anyhow::anyhow!("The guest clipboard did not respond."))),
             };
             if let Some(error) = error {
@@ -134,12 +138,6 @@ impl DisplayView {
                 }
             }
         }
-        // Older agents can leave a D-Bus request pending until QEMU's five-second timeout.
-        let copy_timeout = if matches!(session, Session::Dbus(_)) {
-            DBUS_CLIPBOARD_TIMEOUT
-        } else {
-            CLIPBOARD_TIMEOUT
-        };
         if self.copy_requested.is_some_and(|started| started.elapsed() >= copy_timeout) {
             self.copy_requested = None;
             window.push_notification("The guest clipboard did not provide text.", cx);

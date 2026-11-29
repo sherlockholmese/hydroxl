@@ -4,11 +4,12 @@ use sha2::{Digest, Sha256, Sha512};
 use std::{
     fs::{self, File},
     io::Read,
-    path::Path,
+    path::{Path, PathBuf},
 };
-pub(crate) fn manifest(path: &Path) -> Result<()> {
+pub(crate) fn manifest(path: &Path) -> Result<Vec<PathBuf>> {
     let parent = path.parent().context("The manifest folder is missing.")?;
     let contents = fs::read_to_string(path).context("Could not read the appliance manifest.")?;
+    let mut verified = Vec::new();
     for line in contents.lines().map(str::trim).filter(|line| !line.is_empty()) {
         let (algorithm, rest) =
             line.split_once('(').context("The appliance manifest is invalid.")?;
@@ -37,6 +38,27 @@ pub(crate) fn manifest(path: &Path) -> Result<()> {
         };
         if !digest.eq_ignore_ascii_case(expected.trim()) {
             bail!("An appliance checksum does not match. Download the appliance again.");
+        }
+        verified.push(file);
+    }
+    if verified.is_empty() {
+        bail!("The appliance manifest lists no files.");
+    }
+    Ok(verified)
+}
+
+/// A present manifest must cover the descriptor and every disk it references;
+/// anything else would import without checksum verification.
+pub(crate) fn require_coverage(
+    verified: &[PathBuf],
+    required: impl IntoIterator<Item = PathBuf>,
+) -> Result<()> {
+    for file in required {
+        if !verified.contains(&file) {
+            bail!(
+                "The appliance manifest does not verify {}. Download the appliance again.",
+                file.display()
+            );
         }
     }
     Ok(())

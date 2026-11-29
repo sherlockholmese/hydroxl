@@ -1,6 +1,6 @@
 use super::support::{attach, esc, path_text, temporary_xml, valid_target};
 use crate::backend::{self, Connection, Machine};
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result, bail, ensure};
 use roxmltree::{Document, Node};
 use std::{
     fs::{self, File},
@@ -100,11 +100,19 @@ fn tools_drive<'a>(
         "usb"
     } else if (live && controller("scsi")) || !x86 {
         "scsi"
-    } else {
+    } else if controller("sata") {
         "sata"
+    } else {
+        // Boards without AHCI, such as pc/i440fx, expose their optical drives on IDE.
+        "ide"
+    };
+    let prefix = if bus == "ide" {
+        "hd"
+    } else {
+        "sd"
     };
     let target = ('a'..='z')
-        .map(|letter| format!("sd{letter}"))
+        .map(|letter| format!("{prefix}{letter}"))
         .find(|target| !disks.iter().any(|(dev, _)| dev == target))
         .context("No free CD/DVD drive target is available.")?;
     Ok(ToolsDrive::Attach {
@@ -120,8 +128,82 @@ pub(super) fn apply_guest_tools(
     machine: &Machine,
     target: Option<String>,
 ) -> Result<()> {
-    let iso = guest_tools_iso()?;
+    let cache = guest_tools_iso()?;
+    // A system-libvirt QEMU account often cannot traverse $HOME, so the cached ISO is
+    // staged beside the machine's disks. The cache path stays as a fallback, and a
+    // staging problem never fails the mount itself.
+    let iso = match staged_tools(machine, &cache) {
+        Ok(staged) => staged,
+        Err(error) => {
+            eprintln!("Could not stage guest tools beside the machine's disks: {error:#}");
+            cache
+        }
+    };
     mount_tools(c, machine, &iso, target.as_deref())
+}
+
+/// The file name of the tools ISO, cached and staged beside a machine's disks alike.
+const TOOLS_ISO: &str = "virtio-win.iso";
+
+/// The folder holding the machine's disk images, when its first disk is a file.
+fn disk_folder(disk: Option<&str>) -> Option<&Path> {
+    disk.map(Path::new).and_then(Path::parent).filter(|folder| !folder.as_os_str().is_empty())
+}
+
+/// Stages the cached tools ISO in the folder holding the machine's disks, hard-linked
+/// when possible, and records it as owned storage so removing the machine cleans it up.
+/// Returns the cache path itself when the machine has no disk folder, and errors when
+/// staging is not possible so the caller can fall back.
+fn staged_tools(machine: &Machine, cache: &Path) -> Result<PathBuf> {
+    let Some(folder) = disk_folder(machine.disk.as_deref()) else {
+        return Ok(cache.to_path_buf());
+    };
+    let staged = folder.join(TOOLS_ISO);
+    if staged.exists() {
+        if super::removal::owns_machine_folder(&staged, &machine.id) {
+            fs::remove_file(&staged).context("Could not refresh the staged guest tools.")?;
+        } else {
+            // A file of the same name that this app did not stage; leave it alone.
+            return Ok(cache.to_path_buf());
+        }
+    }
+    if fs::hard_link(cache, &staged).is_err() {
+        fs::copy(cache, &staged)
+            .context("Could not copy the guest tools beside the machine's disks.")?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&staged, fs::Permissions::from_mode(0o644))
+                .context("Could not make the staged guest tools readable.")?;
+        }
+    }
+    record_owned_file(folder, &machine.id, TOOLS_ISO)?;
+    Ok(staged)
+}
+
+/// Adds one staged file to the machine folder's ownership record, the same record
+/// `record_owned_storage` writes, so removal cleans up files beyond the disk images.
+fn record_owned_file(folder: &Path, uuid: &str, name: &str) -> Result<()> {
+    let path = folder.join(backend::STORAGE_RECORD);
+    let mut record = match fs::read(&path) {
+        Ok(bytes) => {
+            let record = serde_json::from_slice::<backend::OwnedStorage>(&bytes)
+                .context("Could not read the storage ownership record.")?;
+            ensure!(record.uuid == uuid, "The storage folder belongs to another machine.");
+            record
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => backend::OwnedStorage {
+            uuid: uuid.into(),
+            disks: Vec::new(),
+        },
+        Err(error) => return Err(error).context("Could not read the storage ownership record."),
+    };
+    if !record.disks.iter().any(|disk| disk == name) {
+        record.disks.push(name.into());
+        crate::files::write_atomic(&path, &serde_json::to_vec(&record)?)
+            .context("Could not record the staged guest tools.")?;
+    }
+    Ok(())
 }
 
 pub(super) fn apply_triton_driver(c: Connection, machine: &Machine) -> Result<()> {
@@ -163,6 +245,14 @@ fn guest_tools_iso() -> Result<PathBuf> {
     let folder =
         backend::data_dir()?.parent().context("The data folder is missing.")?.join("tools");
     fs::create_dir_all(&folder)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        // QEMU may run as another account for system machines, so keep the tools
+        // cache traversable even under a restrictive umask.
+        fs::set_permissions(&folder, fs::Permissions::from_mode(0o755))
+            .context("Could not make the guest tools cache readable.")?;
+    }
     let iso = folder.join("virtio-win.iso");
     if !valid_iso(&iso) {
         let download = crate::files::stage(&iso)
@@ -190,6 +280,14 @@ fn guest_tools_iso() -> Result<PathBuf> {
             .sync_all()
             .context("Could not finish writing the guest tools download.")?;
         download.persist(&iso).context("Could not update the guest tools cache.")?;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        // A staged download keeps its private 0600 mode, and older caches may too;
+        // QEMU may run as another account for system machines, so make it readable.
+        fs::set_permissions(&iso, fs::Permissions::from_mode(0o644))
+            .context("Could not make the guest tools download readable.")?;
     }
     Ok(iso)
 }
@@ -285,6 +383,83 @@ mod tests {
         assert_eq!(tools_drive(&Document::parse(&xml)?, TOOLS, None)?, ToolsDrive::Insert("sdc"));
         let xml = format!("<domain><devices>{INSTALLER}{empty}{mounted}</devices></domain>");
         assert_eq!(tools_drive(&Document::parse(&xml)?, TOOLS, None)?, ToolsDrive::Mounted);
+        Ok(())
+    }
+
+    #[test]
+    fn a_stopped_x86_machine_without_ahci_attaches_an_ide_drive() -> Result<()> {
+        let plain =
+            "<domain><devices><disk device='disk'><target dev='vda'/></disk></devices></domain>";
+        assert_eq!(
+            tools_drive(&Document::parse(plain)?, TOOLS, None)?,
+            ToolsDrive::Attach {
+                target: "hda".into(),
+                bus: "ide",
+                live: false
+            }
+        );
+        let with_ahci = "<domain><devices><controller type='sata'/><disk device='disk'><target dev='vda'/></disk></devices></domain>";
+        assert_eq!(
+            tools_drive(&Document::parse(with_ahci)?, TOOLS, None)?,
+            ToolsDrive::Attach {
+                target: "sda".into(),
+                bus: "sata",
+                live: false
+            }
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn derives_the_machine_storage_folder_from_the_disk_path() {
+        assert_eq!(
+            disk_folder(Some("/home/u/.local/share/hydroxl/machines/win7/disk.qcow2")),
+            Some(Path::new("/home/u/.local/share/hydroxl/machines/win7"))
+        );
+        assert_eq!(disk_folder(Some("disk.qcow2")), None);
+        assert_eq!(disk_folder(None), None);
+    }
+
+    #[test]
+    fn stages_the_tools_iso_beside_the_machine_disks() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let folder = dir.path().join("machine");
+        fs::create_dir_all(&folder)?;
+        let cache = dir.path().join("cache.iso");
+        fs::write(&cache, b"tools")?;
+        let machine = |disk: Option<&str>| Machine {
+            id: "1111-2222".into(),
+            name: "test".into(),
+            state: crate::backend::State::Stopped,
+            cpus: 1,
+            memory_mib: 512,
+            arch: "x86_64".into(),
+            disk: disk.map(str::to_owned),
+            network: "user".into(),
+            display: "spice".into(),
+            acceleration: "KVM".into(),
+            qemu_backend: crate::backend::QemuBackend::System,
+            autostart: false,
+            saved_state: false,
+            notes: String::new(),
+            os: String::new(),
+            icon: String::new(),
+            spice_viewer: false,
+        };
+        // A machine without file-backed disks keeps using the cache.
+        assert_eq!(staged_tools(&machine(None), &cache)?, cache);
+        // The ISO is staged beside the disks and recorded as owned storage.
+        let m = machine(Some(&folder.join("disk.qcow2").to_string_lossy()));
+        let staged = staged_tools(&m, &cache)?;
+        assert_eq!(staged, folder.join(TOOLS_ISO));
+        assert_eq!(fs::read(&staged)?, fs::read(&cache)?);
+        assert!(crate::operations::removal::owns_machine_folder(&staged, "1111-2222"));
+        // Staging again refreshes the file it owns.
+        assert_eq!(staged_tools(&m, &cache)?, staged);
+        // A same-named file the app did not stage is left alone.
+        fs::remove_file(folder.join(backend::STORAGE_RECORD))?;
+        assert_eq!(staged_tools(&m, &cache)?, cache);
+        assert!(folder.join(TOOLS_ISO).is_file());
         Ok(())
     }
 }

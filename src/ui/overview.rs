@@ -1,5 +1,5 @@
 use super::devices::disk_usage;
-use super::primitives::{fact as row, section};
+use super::primitives::{caption, fact as row, section};
 use crate::app::{Job, Workspace};
 use crate::backend::{Machine, QemuBackend, State};
 use crate::operations::Operation;
@@ -32,11 +32,13 @@ impl Workspace {
             .flatten()
             .filter(|(id, _)| id == &machine.id)
             .map(|(_, preview)| preview.clone());
+        // ScaleDown keeps the letterboxing of Contain without ever drawing a frame
+        // larger than the size it was captured at.
         let preview = live
-            .map(|frame| img(frame).size_full().object_fit(ObjectFit::Contain).into_any_element())
+            .map(|frame| img(frame).size_full().object_fit(ObjectFit::ScaleDown).into_any_element())
             .or_else(|| {
                 self.details.preview.clone().map(|frame| {
-                    img(frame).size_full().object_fit(ObjectFit::Contain).into_any_element()
+                    img(frame).size_full().object_fit(ObjectFit::ScaleDown).into_any_element()
                 })
             });
         let well = match preview {
@@ -55,6 +57,11 @@ impl Workspace {
                     .size(px(40.))
                     .text_color(p.muted),
                 )
+                // A running guest without a frame yet is waiting on its display,
+                // not broken; the caption says so. Powered off stays quiet.
+                .when(machine.state == State::Running, |state| {
+                    state.child(caption("Waiting for the display…", p))
+                })
                 .into_any_element(),
         };
         let surface =
@@ -183,7 +190,11 @@ impl Workspace {
                     .filter_map(|n| {
                         let range = n.children().find(|c| c.has_tag_name("range"))?;
                         let host = range.attribute("start")?;
-                        Some(format!("{host} → {}", range.attribute("to").unwrap_or(host)))
+                        let protocol = n.attribute("proto").unwrap_or("tcp").to_uppercase();
+                        Some(format!(
+                            "{protocol} {host} → {}",
+                            range.attribute("to").unwrap_or(host)
+                        ))
                     })
                     .collect()
             })

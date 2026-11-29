@@ -62,6 +62,20 @@ impl Session {
         }
     }
 
+    /// The monitors the session exposes and the one it is showing. Above one
+    /// monitor, the viewer offers a picker.
+    pub(crate) fn monitors(&self) -> (u32, u32) {
+        let frame = self.frame().lock().unwrap_or_else(|e| e.into_inner());
+        (frame.monitors, frame.selected_monitor)
+    }
+
+    /// Shows the given monitor from now on. Only SPICE sessions have several.
+    pub(crate) fn select_monitor(&self, monitor: u32) {
+        if let Self::Spice(session) = self {
+            session.send(Input::SelectMonitor(monitor));
+        }
+    }
+
     pub(crate) fn close(&self) {
         match self {
             Self::Vnc(session) => session.close(),

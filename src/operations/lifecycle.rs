@@ -148,6 +148,11 @@ pub(super) fn disposable(c: Connection, machine: &Machine) -> Result<()> {
             edits.push((source.range(), format!("<source file='{}'/>", esc(path_text(&overlay)?))));
             if let Some(driver) = disk.children().find(|n| n.has_tag_name("driver")) {
                 edits.push((driver.range(), "<driver name='qemu' type='qcow2'/>".into()));
+            } else {
+                // Without a driver element the fresh qcow2 overlay would be read as raw.
+                let at = disk.range().start
+                    + xml[disk.range()].find('>').context("A disk configuration is malformed.")?;
+                edits.push((at..at, "<driver name='qemu' type='qcow2'/>".into()));
             }
         }
         // Keep the original stopped machine untouched and launch a separate transient guest.

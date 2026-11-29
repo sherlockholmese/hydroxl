@@ -213,6 +213,8 @@ pub struct HardwareDraft {
     pub local_dbus: bool,
     pub sound: String,
     pub clipboard: bool,
+    /// Guest audio is captured through a host sound server backend.
+    pub microphone: bool,
     /// Video memory in MiB; 0 is the model default.
     pub vram: u32,
     pub platform: crate::operations::Platform,
@@ -232,6 +234,9 @@ pub struct Nic {
     pub source: String,
     pub model: String,
     pub isolated: bool,
+    /// Bandwidth limits in MiB/s; 0 is unlimited.
+    pub bandwidth_in: u32,
+    pub bandwidth_out: u32,
 }
 
 pub const NIC_MODELS: &[(&str, &str)] = &[
@@ -301,6 +306,17 @@ fn platform(doc: &roxmltree::Document) -> crate::operations::Platform {
     }
 }
 
+/// An interface's bandwidth limit in MiB/s, from `<inbound average='…'>` (KiB/s) under
+/// its `<bandwidth>` element. Absent means 0 (unlimited); a live limit below 1 MiB/s
+/// reads back as 1 so it is never mistaken for unlimited.
+fn limit_mib(bandwidth: Option<roxmltree::Node>, side: &str) -> u32 {
+    bandwidth
+        .and_then(|bandwidth| bandwidth.children().find(|c| c.has_tag_name(side)))
+        .and_then(|side| side.attribute("average"))
+        .and_then(|average| average.parse::<u32>().ok())
+        .map_or(0, |kib| (kib / 1024).max(u32::from(kib > 0)))
+}
+
 fn nics(doc: &roxmltree::Document) -> Vec<Nic> {
     doc.descendants()
         .filter(|n| n.has_tag_name("interface"))
@@ -311,6 +327,7 @@ fn nics(doc: &roxmltree::Document) -> Vec<Nic> {
                 .children()
                 .find(|c| c.has_tag_name("source"))
                 .and_then(|c| c.attribute("network").or_else(|| c.attribute("bridge")));
+            let bandwidth = n.children().find(|c| c.has_tag_name("bandwidth"));
             Some(Nic {
                 mac: mac.into(),
                 new_mac: mac.into(),
@@ -329,6 +346,8 @@ fn nics(doc: &roxmltree::Document) -> Vec<Nic> {
                 isolated: n
                     .children()
                     .any(|c| c.has_tag_name("port") && c.attribute("isolated") == Some("yes")),
+                bandwidth_in: limit_mib(bandwidth, "inbound"),
+                bandwidth_out: limit_mib(bandwidth, "outbound"),
             })
         })
         .collect()
@@ -385,6 +404,20 @@ impl HardwareDraft {
             } else {
                 c.clipboard
             },
+            // Capture is on when the sound card's audio reference is bound to a device
+            // on a host sound server; off rebinds it to the viewer's audio device.
+            microphone: doc.descendants().filter(|n| n.has_tag_name("sound")).any(|card| {
+                card.children()
+                    .filter(|reference| reference.has_tag_name("audio"))
+                    .filter_map(|reference| reference.attribute("id"))
+                    .any(|id| {
+                        doc.descendants().any(|n| {
+                            n.has_tag_name("audio")
+                                && n.attribute("id") == Some(id)
+                                && matches!(n.attribute("type"), Some("pipewire" | "pulseaudio"))
+                        })
+                    })
+            }),
             vram,
             platform: platform(&doc),
             nics: nics(&doc),
@@ -431,7 +464,12 @@ impl HardwareDraft {
         if self.platform != original.platform {
             ops.push(Op::Platform(self.platform.clone()));
         }
-        for (nic, before) in self.nics.iter().zip(&original.nics) {
+        for nic in &self.nics {
+            // NICs are identified by their saved MAC, not their position: the draft can
+            // outlive a refresh that removed or reordered cards.
+            let Some(before) = original.nics.iter().find(|before| before.mac == nic.mac) else {
+                continue;
+            };
             if nic != before {
                 ops.push(Op::Nic(crate::operations::NicChange {
                     mac: before.mac.clone(),
@@ -440,6 +478,9 @@ impl HardwareDraft {
                     model: nic.model.clone(),
                     new_mac: nic.new_mac.clone(),
                     isolated: nic.isolated,
+                    // Limits in MiB/s; none at all when both directions are unlimited.
+                    bandwidth: (nic.bandwidth_in > 0 || nic.bandwidth_out > 0)
+                        .then(|| (u64::from(nic.bandwidth_in), u64::from(nic.bandwidth_out))),
                 }));
             }
         }
@@ -458,6 +499,7 @@ impl HardwareDraft {
             accel3d: self.accel3d,
             sound: self.sound.clone(),
             clipboard: self.clipboard,
+            microphone: self.microphone,
             vram: self.vram,
         }
     }
@@ -472,4 +514,148 @@ fn topology(doc: &roxmltree::Document) -> Option<crate::backend::Topology> {
         cores: get("cores"),
         threads: get("threads"),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::HardwareDraft;
+    use crate::operations::Operation;
+
+    fn interface(mac: &str, model: &str) -> String {
+        format!(
+            "<interface type='network'><mac address='{mac}'/><source network='default'/>\
+             <model type='{model}'/></interface>"
+        )
+    }
+
+    /// An interface whose `<bandwidth>` limits are `inbound`/`outbound` KiB/s.
+    fn limited_interface(mac: &str, inbound: u32, outbound: u32) -> String {
+        format!(
+            "<interface type='network'><mac address='{mac}'/><source network='default'/>\
+             <model type='virtio'/><bandwidth><inbound average='{inbound}'/>\
+             <outbound average='{outbound}'/></bandwidth></interface>"
+        )
+    }
+
+    fn draft(interfaces: &str) -> HardwareDraft {
+        let machine = &crate::backend::demo_machines()[0];
+        let xml = format!(
+            "<domain type='kvm'><name>{}</name><memory unit='MiB'>8192</memory>\
+             <vcpu>4</vcpu>{interfaces}</domain>",
+            machine.name
+        );
+        HardwareDraft::read(machine, &xml).expect("the fixture XML parses")
+    }
+
+    /// A draft whose domain carries extra device XML, such as an audio backend.
+    fn device_draft(devices: &str) -> HardwareDraft {
+        let machine = &crate::backend::demo_machines()[0];
+        let xml = format!(
+            "<domain type='kvm'><name>{}</name><memory unit='MiB'>8192</memory>\
+             <vcpu>4</vcpu><devices>{devices}</devices></domain>",
+            machine.name
+        );
+        HardwareDraft::read(machine, &xml).expect("the fixture XML parses")
+    }
+
+    #[test]
+    fn nic_changes_follow_the_saved_mac_not_the_list_position() {
+        let removed = "52:54:00:00:00:01";
+        let kept = "52:54:00:00:00:02";
+        // The draft was read while both cards existed and the first was edited.
+        let both = format!("{}{}", interface(removed, "e1000"), interface(kept, "virtio"));
+        let mut stale = draft(&both);
+        stale.nics[0].model = "rtl8139".into();
+        // The current configuration has only the second card.
+        let current = draft(&interface(kept, "virtio"));
+        // The removed card's edit must not be applied to the card that remains.
+        assert!(!stale.changes(&current).iter().any(|op| matches!(op, Operation::Nic(_))));
+
+        // An edit to a card that still exists is applied to that card.
+        let mut edited = draft(&interface(kept, "virtio"));
+        edited.nics[0].new_mac = "52:54:00:00:00:03".into();
+        let changes = edited.changes(&draft(&interface(kept, "virtio")));
+        assert!(matches!(
+            changes.as_slice(),
+            [Operation::Nic(change)] if change.mac == kept && change.new_mac == "52:54:00:00:00:03"
+        ));
+    }
+
+    #[test]
+    fn bandwidth_limits_read_in_mib_and_follow_the_card() {
+        let kept = "52:54:00:00:00:02";
+        // 2048/1024 KiB/s read back as 2/1 MiB/s.
+        let limited = draft(&limited_interface(kept, 2048, 1024));
+        assert_eq!((limited.nics[0].bandwidth_in, limited.nics[0].bandwidth_out), (2, 1));
+        // An unchanged card with limits proposes no change.
+        assert!(
+            !limited
+                .changes(&draft(&limited_interface(kept, 2048, 1024)))
+                .iter()
+                .any(|op| matches!(op, Operation::Nic(_)))
+        );
+        // A bandwidth change alone still proposes exactly one change for that card.
+        let mut edited = draft(&interface(kept, "virtio"));
+        edited.nics[0].bandwidth_in = 10;
+        edited.nics[0].bandwidth_out = 25;
+        let changes = edited.changes(&draft(&interface(kept, "virtio")));
+        assert!(matches!(
+            changes.as_slice(),
+            [Operation::Nic(change)] if change.mac == kept && change.bandwidth == Some((10, 25))
+        ));
+        // One unlimited direction keeps the limit: only none at all proposes None.
+        let mut mixed = draft(&interface(kept, "virtio"));
+        mixed.nics[0].bandwidth_out = 5;
+        let changes = mixed.changes(&draft(&interface(kept, "virtio")));
+        assert!(matches!(
+            changes.as_slice(),
+            [Operation::Nic(change)] if change.bandwidth == Some((0, 5))
+        ));
+        // Clearing limits that the saved configuration had proposes unlimited.
+        let changes = draft(&interface(kept, "virtio")).changes(&limited);
+        assert!(matches!(
+            changes.as_slice(),
+            [Operation::Nic(change)] if change.bandwidth.is_none()
+        ));
+    }
+
+    #[test]
+    fn microphone_follows_the_sound_cards_audio_reference() {
+        // On: the card's reference is bound to a host sound server backend. The
+        // backend's own shape does not matter; only the binding does.
+        assert!(
+            device_draft(
+                "<sound model='ich9'><audio id='1'/></sound>\
+                          <audio id='1' type='pipewire'/>"
+            )
+            .microphone
+        );
+        assert!(
+            device_draft(
+                "<sound model='ich9'><audio id='1'/></sound>\
+                          <audio id='1' type='pulseaudio'><input/></audio>"
+            )
+            .microphone
+        );
+        // Off: the reference is bound to the viewer's audio device, whatever
+        // that device itself carries.
+        assert!(
+            !device_draft(
+                "<sound model='ich9'><audio id='1'/></sound>\
+                           <audio id='1' type='spice'><input/></audio>"
+            )
+            .microphone
+        );
+        // No reference at all: capture is off, even with a host backend defined.
+        assert!(!device_draft("<sound model='ich9'/><audio id='1' type='pipewire'/>").microphone);
+        // A draft that turns capture on proposes exactly the display change.
+        let mut edited = device_draft("");
+        edited.microphone = true;
+        let changes = edited.changes(&device_draft(""));
+        assert!(matches!(
+            changes.as_slice(),
+            [Operation::Display { settings: Some(settings), local_dbus: None }]
+                if settings.microphone
+        ));
+    }
 }

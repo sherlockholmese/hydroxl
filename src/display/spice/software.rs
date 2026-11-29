@@ -1,6 +1,6 @@
 //! SPICE primary-surface lifetime and CPU framebuffer updates.
 use super::{
-    Client,
+    DisplayRef,
     api::{Object, Primary},
 };
 use crate::display::{
@@ -131,7 +131,8 @@ pub(super) unsafe extern "C" fn on_create(
     pixels: Object,
     data: Object,
 ) {
-    let client = unsafe { &*data.cast::<Client>() };
+    let display = unsafe { &*data.cast::<DisplayRef>() };
+    let client = unsafe { &*display.client };
     let mut primary = Primary {
         format,
         width,
@@ -146,12 +147,17 @@ pub(super) unsafe extern "C" fn on_create(
     if unsafe { (client.api.spice_display_channel_get_primary)(channel, 0, &mut primary) } == 0 {
         return;
     }
-    client.software.borrow_mut().create(primary);
+    if let Some(mut monitor) = client.monitor_mut(display.id) {
+        monitor.software.create(primary);
+    }
 }
 
 pub(super) unsafe extern "C" fn on_primary_destroy(_: Object, data: Object) {
-    let client = unsafe { &*data.cast::<Client>() };
-    client.software.borrow_mut().destroy();
+    let display = unsafe { &*data.cast::<DisplayRef>() };
+    let client = unsafe { &*display.client };
+    if let Some(mut monitor) = client.monitor_mut(display.id) {
+        monitor.software.destroy();
+    }
 }
 
 pub(super) unsafe extern "C" fn on_damage(
@@ -162,16 +168,22 @@ pub(super) unsafe extern "C" fn on_damage(
     height: c_int,
     data: Object,
 ) {
-    let client = unsafe { &*data.cast::<Client>() };
+    let display = unsafe { &*data.cast::<DisplayRef>() };
+    let client = unsafe { &*display.client };
     if std::env::var_os("HYDROXL_DEBUG_DISPLAY").is_some() {
         eprintln!("invalidate {x},{y} {width}x{height}");
     }
-    client.software.borrow_mut().invalidate(x, y, width, height);
+    if let Some(mut monitor) = client.monitor_mut(display.id) {
+        monitor.software.invalidate(x, y, width, height);
+    }
 }
 
 pub(super) unsafe extern "C" fn on_display_mark(_: Object, marked: c_int, data: Object) {
-    let client = unsafe { &*data.cast::<Client>() };
-    client.software.borrow_mut().marked = marked != 0;
+    let display = unsafe { &*data.cast::<DisplayRef>() };
+    let client = unsafe { &*display.client };
+    if let Some(mut monitor) = client.monitor_mut(display.id) {
+        monitor.software.marked = marked != 0;
+    }
 }
 
 // The primary data must be valid for its dimensions and stride for this call.

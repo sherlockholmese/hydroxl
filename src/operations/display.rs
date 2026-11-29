@@ -159,6 +159,7 @@ fn display_settings(
         accel3d,
         sound,
         clipboard,
+        microphone,
         vram,
     }: DisplaySettings,
     local_dbus: Option<bool>,
@@ -291,7 +292,126 @@ fn display_settings(
             )?;
         }
     }
+    xml = microphone_xml(&xml, microphone, backend::host_audio_backend())?;
     Ok(xml)
+}
+
+/// Attaches or removes the host capture backend the microphone setting controls, by
+/// binding the guest's sound cards to it. A host `<audio>` device is bare — libvirt's
+/// defaults enable both input and output for these backends, and the bare element is
+/// also the only form this stack keeps through a define — and every sound card's
+/// audio reference is rebound to it, while the viewer's spice or D-Bus playback
+/// device stays in place, unreferenced, ready for off. While capture is on, guest
+/// playback also routes through the host backend instead of the viewer: for this
+/// local app that is the same speakers, and it is the same arrangement the D-Bus
+/// transport already uses. Pure, so it can be tested without libvirt.
+fn microphone_xml(xml: &str, microphone: bool, backend: Option<&str>) -> Result<String> {
+    let doc = roxmltree::Document::parse(xml)?;
+    let devices = doc
+        .root_element()
+        .children()
+        .find(|n| n.has_tag_name("devices"))
+        .context("The machine has no device configuration.")?;
+    let audio_id = |n: &roxmltree::Node| n.attribute("id").and_then(|id| id.parse::<u32>().ok());
+    // The backends of a host sound server; spice and dbus serve the viewer.
+    let is_host = |n: &roxmltree::Node| {
+        n.has_tag_name("audio")
+            && n.attribute("type").is_some_and(|kind| !matches!(kind, "spice" | "dbus"))
+    };
+    let host_devices: Vec<_> = devices.children().filter(is_host).collect();
+    let mut edits: Vec<(std::ops::Range<usize>, String)> = Vec::new();
+    let next_free_id = || -> Result<u32> {
+        let used: Vec<u32> = doc
+            .descendants()
+            .filter(|n| n.has_tag_name("audio"))
+            .filter_map(|n| n.attribute("id").and_then(|id| id.parse().ok()))
+            .collect();
+        (1..).find(|id| !used.contains(id)).context("No free audio id is available.")
+    };
+    let bind_to = if microphone {
+        let backend =
+            backend.context("Microphone capture needs PipeWire or PulseAudio on the host.")?;
+        // Retire capture devices for another host backend before adding the current one.
+        for device in host_devices.iter().filter(|n| n.attribute("type") != Some(backend)) {
+            edits.push((device.range(), String::new()));
+        }
+        match host_devices.iter().find(|n| n.attribute("type") == Some(backend)).and_then(&audio_id)
+        {
+            Some(id) => Some(id),
+            None => {
+                let free = next_free_id()?;
+                let (range, replacement) = crate::xml::append_child(
+                    xml,
+                    devices,
+                    &format!("<audio id='{free}' type='{backend}'/>"),
+                )?;
+                edits.push((range, replacement));
+                Some(free)
+            }
+        }
+    } else {
+        // A D-Bus display plays through its host backend as part of the transport, not
+        // the microphone: that arrangement, which records as readily as it plays,
+        // stays as it is.
+        if devices
+            .children()
+            .any(|n| n.has_tag_name("graphics") && n.attribute("type") == Some("dbus"))
+        {
+            return Ok(xml.to_owned());
+        }
+        for device in &host_devices {
+            edits.push((device.range(), String::new()));
+        }
+        // Sound cards go back to the viewer's playback device, restoring the default
+        // audio this flow usually maintains when the domain has none left.
+        let rebound = devices
+            .children()
+            .any(|n| n.has_tag_name("sound") && n.children().any(|c| c.has_tag_name("audio")));
+        if !rebound {
+            None
+        } else {
+            match devices.children().find(|n| n.has_tag_name("audio") && !is_host(n)) {
+                Some(device) => audio_id(&device),
+                None => {
+                    let free = next_free_id()?;
+                    let (range, replacement) = crate::xml::append_child(
+                        xml,
+                        devices,
+                        &format!("<audio id='{free}' type='spice'/>"),
+                    )?;
+                    edits.push((range, replacement));
+                    Some(free)
+                }
+            }
+        }
+    };
+    // Sound cards bind to one backend: the first reference is rewritten to the bound
+    // device, extra references are folded into it, and a card without one gains it.
+    if let Some(bind_to) = bind_to {
+        for sound in devices.children().filter(|n| n.has_tag_name("sound")) {
+            let references: Vec<_> = sound.children().filter(|n| n.has_tag_name("audio")).collect();
+            match references.first() {
+                Some(first) => {
+                    if audio_id(first) != Some(bind_to) {
+                        let id =
+                            first.attribute_node("id").context("The audio reference has no id.")?;
+                        edits.push((id.range_value(), bind_to.to_string()));
+                    }
+                    for extra in references.iter().skip(1) {
+                        edits.push((extra.range(), String::new()));
+                    }
+                }
+                None => {
+                    let (range, replacement) =
+                        crate::xml::append_child(xml, sound, &format!("<audio id='{bind_to}'/>"))?;
+                    edits.push((range, replacement));
+                }
+            }
+        }
+    }
+    let mut updated = xml.to_owned();
+    crate::xml::apply_edits(&mut updated, edits)?;
+    Ok(updated)
 }
 
 fn gl_xml(enabled: bool, render_node: Option<&str>) -> String {
@@ -471,6 +591,8 @@ fn restore_graphics(
                 local = true;
             }
             Some("vnc" | "egl-headless") if accelerated => {}
+            // A leftover local D-Bus display is superseded by the regenerated graphics.
+            Some("dbus") => {}
             kind => {
                 local |= kind == Some("vnc");
                 restored.push_str(&node.document().input_text()[node.range()]);
@@ -587,6 +709,76 @@ mod tests {
         assert!(restored.contains("<redirdev bus='usb' type='spicevmc'/>"));
         assert!(restored.contains("<audio id='1' type='spice'/>"));
         assert!(restored.contains("<channel type='spicevmc'>"));
+        Ok(())
+    }
+
+    #[test]
+    fn a_backed_up_local_dbus_display_is_not_restored_beside_spice() -> Result<()> {
+        let xml = "<domain type='kvm'><name>test</name><devices><graphics type='dbus'/></devices></domain>";
+        let dbus = switch_transport(xml, true, false, None)?;
+        assert!(dbus.contains(DISPLAY_NS));
+        let restored = switch_transport(&dbus, false, true, None)?;
+        let document = roxmltree::Document::parse(&restored)?;
+        let graphics: Vec<_> = document
+            .descendants()
+            .filter(|node| node.has_tag_name("graphics"))
+            .map(|node| node.attribute("type").unwrap_or_default())
+            .collect();
+        assert_eq!(graphics, vec!["spice"]);
+        Ok(())
+    }
+
+    #[test]
+    fn microphone_capture_rebinds_the_sound_cards() -> Result<()> {
+        let plain = "<domain type='kvm'><name>test</name><devices>\
+             <sound model='ich9'><audio id='1'/></sound>\
+             <sound model='ac97'><audio id='1'/></sound>\
+             <sound model='usb'/>\
+             <audio id='1' type='spice'/>\
+             </devices></domain>";
+        // On: a bare host backend appears and every sound card binds to it; the
+        // viewer's playback device stays in place, unreferenced, ready for off.
+        let on = microphone_xml(plain, true, Some("pipewire"))?;
+        assert!(on.contains("<audio id='2' type='pipewire'/>"));
+        assert!(on.contains("<sound model='ich9'><audio id='2'/></sound>"));
+        assert!(on.contains("<sound model='ac97'><audio id='2'/></sound>"));
+        assert!(on.contains("<sound model='usb'><audio id='2'/></sound>"));
+        assert!(on.contains("<audio id='1' type='spice'/>"));
+        // Applying again is a no-op, and a define round trip is too: both the bare
+        // device and the sound card references survive libvirt's canonicalization.
+        assert_eq!(microphone_xml(&on, true, Some("pipewire"))?, on);
+        // Off: the host backend goes and the cards rebind to the viewer's device.
+        let off = microphone_xml(&on, false, None)?;
+        assert!(!off.contains("pipewire"));
+        assert!(off.contains("<sound model='ich9'><audio id='1'/></sound>"));
+        assert!(off.contains("<sound model='usb'><audio id='1'/></sound>"));
+        assert!(off.contains("<audio id='1' type='spice'/>"));
+        // Another host backend retires the old capture device and rebinds to its own.
+        let swapped = microphone_xml(&on, true, Some("pulseaudio"))?;
+        assert!(swapped.contains("<audio id='3' type='pulseaudio'/>"));
+        assert!(swapped.contains("<sound model='ich9'><audio id='3'/></sound>"));
+        assert!(!swapped.contains("pipewire"));
+        // A D-Bus display plays through its host backend as part of the transport;
+        // turning the microphone off leaves that arrangement alone.
+        let dbus = "<domain type='kvm'><name>test</name><devices>\
+             <graphics type='dbus' p2p='yes'/>\
+             <sound model='ich9'><audio id='1'/></sound>\
+             <audio id='1' type='pipewire'/>\
+             </devices></domain>";
+        assert_eq!(microphone_xml(dbus, false, None)?, dbus);
+        // A domain left without a playback device regains the flow's usual default.
+        let bare = "<domain type='kvm'><name>test</name><devices>\
+             <sound model='ich9'><audio id='2'/></sound>\
+             <audio id='2' type='pipewire'/>\
+             </devices></domain>";
+        let restored = microphone_xml(bare, false, None)?;
+        assert!(restored.contains("<audio id='1' type='spice'/>"));
+        assert!(restored.contains("<sound model='ich9'><audio id='1'/></sound>"));
+        // Without a host audio server the setting is refused.
+        assert_eq!(
+            microphone_xml(plain, true, None).unwrap_err().to_string(),
+            "Microphone capture needs PipeWire or PulseAudio on the host."
+        );
         Ok(())
     }
 }

@@ -8,7 +8,7 @@ pub(super) fn apply_firmware(c: Connection, machine: &Machine, uefi: bool) -> Re
     let mut xml = backend::virsh(c, &["dumpxml", id, "--inactive"])?;
     xml = replace_child(&xml, "os", "loader", "")?;
     xml = replace_child(&xml, "os", "nvram", "")?;
-    xml = replace_child(&xml, "os", "firmware", "")?;
+    // firmware is an attribute of <os>; the open-tag rewrite below clears it.
     let doc = roxmltree::Document::parse(&xml)?;
     let os = doc
         .descendants()

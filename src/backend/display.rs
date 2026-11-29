@@ -36,7 +36,13 @@ pub(super) fn ensure_display(connection: Connection, id: &str) -> Result<()> {
             && n.attribute("type") == Some("usb")
             && n.attribute("model") != Some("none")
     });
-    if vnc && tablet && xml == original {
+    // A USB controller set to "none" is deliberate: no controller and no USB tablet are added.
+    let usb_disabled = has(&|n| {
+        n.has_tag_name("controller")
+            && n.attribute("type") == Some("usb")
+            && n.attribute("model") == Some("none")
+    });
+    if vnc && (tablet || usb_disabled) && xml == original {
         return Ok(());
     }
     let mut add = String::new();
@@ -44,7 +50,7 @@ pub(super) fn ensure_display(connection: Connection, id: &str) -> Result<()> {
         add += "<graphics type='vnc' autoport='yes'><listen type='socket'/></graphics>";
     }
     // An absolute tablet keeps the guest pointer exactly under the host pointer.
-    if !tablet {
+    if !tablet && !usb_disabled {
         if !usb {
             add += "<controller type='usb' model='qemu-xhci'/>";
         }

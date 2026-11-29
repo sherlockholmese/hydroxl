@@ -1,6 +1,7 @@
 use super::{Job, Workspace};
 use crate::operations::Operation;
 use crate::workflows::HardwareDraft;
+use gpui_kit::component::input::{self, InputState};
 use gpui_kit::*;
 
 impl Workspace {
@@ -100,5 +101,82 @@ impl Workspace {
             return;
         }
         self.begin(Job::Operation(machine, Operation::Sequence(ops)), None, cx);
+    }
+
+    /// Keeps the bandwidth fields for the selected machine's cards present and in step
+    /// with the draft. They are made here rather than in render: an input state needs
+    /// its window. Typing keeps a field in step as it changes, so syncing only has to
+    /// follow changes that did not come from the field itself.
+    pub(crate) fn sync_bandwidth_inputs(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(id) = self.selected_machine().map(|machine| machine.id.clone()) else {
+            self.bandwidth_inputs.clear();
+            return;
+        };
+        let macs: Vec<String> = self
+            .details
+            .devices
+            .iter()
+            .filter(|device| device.kind == "network")
+            .map(|device| device.target.clone())
+            .collect();
+        let mut changed = false;
+        self.bandwidth_inputs.retain(|(owner, mac), _| owner != &id || macs.contains(mac));
+        for mac in &macs {
+            if self.bandwidth_inputs.contains_key(&(id.clone(), mac.clone())) {
+                continue;
+            }
+            let (inbound, outbound) = (
+                cx.new(|cx| InputState::new(window, cx).placeholder("Unlimited")),
+                cx.new(|cx| InputState::new(window, cx).placeholder("Unlimited")),
+            );
+            for (field, direction) in [(inbound.clone(), true), (outbound.clone(), false)] {
+                let mac = mac.clone();
+                let source = field.clone();
+                cx.subscribe(&field, move |this, _, event: &input::InputEvent, cx| {
+                    if matches!(event, input::InputEvent::Change) {
+                        let typed = source.read(cx).value().trim().parse::<u32>().unwrap_or(0);
+                        this.edit_hardware(
+                            |d| {
+                                if let Some(nic) = d.nics.iter_mut().find(|n| n.mac == mac) {
+                                    if direction {
+                                        nic.bandwidth_in = typed;
+                                    } else {
+                                        nic.bandwidth_out = typed;
+                                    }
+                                }
+                            },
+                            cx,
+                        );
+                        cx.notify();
+                    }
+                })
+                .detach();
+            }
+            self.bandwidth_inputs.insert((id.clone(), mac.clone()), (inbound, outbound));
+            changed = true;
+        }
+        // Reading the draft back is only worth it while the fields are on screen.
+        if self.tab == 1
+            && let Some((_, current)) = self.hardware_values()
+        {
+            for nic in &current.nics {
+                let Some((inbound, outbound)) =
+                    self.bandwidth_inputs.get(&(id.clone(), nic.mac.clone()))
+                else {
+                    continue;
+                };
+                for (field, value) in
+                    [(inbound.clone(), nic.bandwidth_in), (outbound.clone(), nic.bandwidth_out)]
+                {
+                    if field.read(cx).value().trim().parse::<u32>().unwrap_or(0) != value {
+                        field.update(cx, |s, cx| s.set_value(value.to_string(), window, cx));
+                        changed = true;
+                    }
+                }
+            }
+        }
+        if changed {
+            cx.notify();
+        }
     }
 }

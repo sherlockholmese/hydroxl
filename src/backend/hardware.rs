@@ -77,7 +77,16 @@ pub(super) fn configured_xml(
     let mut has_cpu = false;
     for node in doc.root_element().children().filter(|n| n.is_element()) {
         let replacement = match node.tag_name().name() {
-            "vcpu" => topology.map(|topology| format!("<vcpu>{}</vcpu>", topology.vcpus())),
+            "vcpu" => {
+                let Some(topology) = topology else {
+                    continue;
+                };
+                let text = &xml[node.range()];
+                let open_end = text.find('>').context("The vCPU configuration is invalid.")?;
+                // Keep attributes such as placement or cpuset; replace only the count.
+                let open = text[..open_end].strip_suffix('/').unwrap_or(&text[..open_end]);
+                Some(format!("{open}>{}</vcpu>", topology.vcpus()))
+            }
             "memory" | "currentMemory" => memory_mib.map(|memory| {
                 let tag = node.tag_name().name();
                 format!("<{tag} unit='MiB'>{memory}</{tag}>")
@@ -95,9 +104,10 @@ pub(super) fn configured_xml(
                 } else {
                     &text[..open_end]
                 };
+                // Keep every other child, comments included; only the stale topology is dropped.
                 let inner: String = node
                     .children()
-                    .filter(|c| c.is_element() && !c.has_tag_name("topology"))
+                    .filter(|c| !c.has_tag_name("topology"))
                     .map(|c| &xml[c.range()])
                     .collect();
                 Some(format!("{}>{topology_xml}{inner}</cpu>", open.trim_end()))
@@ -130,4 +140,28 @@ pub(super) fn configured_xml(
     }
     crate::xml::apply_edits(&mut xml, edits)?;
     Ok(xml)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn keeps_vcpu_attributes_and_cpu_comments_when_rewriting_hardware() -> Result<()> {
+        let xml = "<domain type='kvm'><name>t</name>\
+                   <vcpu placement='auto' cpuset='0-3'>4</vcpu>\
+                   <memory unit='KiB'>2097152</memory>\
+                   <cpu mode='host-passthrough'><!-- chosen for the guest -->\
+                   <topology sockets='2' dies='1' cores='2' threads='1'/>\
+                   <cache mode='host-passthrough'/></cpu></domain>";
+        let edited = configured_xml(xml.to_owned(), Some(Topology::one_socket(8)), Some(2048))?;
+        assert!(edited.contains("<vcpu placement='auto' cpuset='0-3'>8</vcpu>"));
+        assert!(edited.contains("<memory unit='MiB'>2048</memory>"));
+        assert!(edited.contains("<!-- chosen for the guest -->"));
+        assert!(edited.contains("<topology sockets='1' dies='1' cores='8' threads='1'/>"));
+        assert!(edited.contains("<cache mode='host-passthrough'/>"));
+        assert!(!edited.contains("sockets='2'"));
+        assert!(roxmltree::Document::parse(&edited).is_ok());
+        Ok(())
+    }
 }

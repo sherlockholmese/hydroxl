@@ -20,6 +20,10 @@ pub struct Framebuffer {
     pub cursor_generation: u64,
     /// Whether QEMU routes pointer events absolutely (a tablet is active in the guest).
     pub absolute: Option<bool>,
+    /// How many monitors the session exposes; SPICE guests can have several heads.
+    pub monitors: u32,
+    /// The monitor being shown, an index below `monitors`.
+    pub selected_monitor: u32,
     /// A single screen that can be addressed by a SetDesktopSize request.
     pub resize_screen: Option<ResizeScreen>,
     pub spice_resize: bool,
@@ -58,6 +62,19 @@ impl Framebuffer {
         self.guest_clipboard_changed(true);
         self.clipboard_text = Some(text);
     }
+
+    /// Builds the overview preview when the viewer asked for one, on whichever thread
+    /// publishes this frame. The pixel averaging never runs on the UI thread. A frame
+    /// without pixels keeps the request pending for the next publication.
+    pub(super) fn publish_preview(&mut self) {
+        if !self.preview_requested {
+            return;
+        }
+        if let Some(thumbnail) = super::thumbnail::sample(self.width, self.height, &self.pixels) {
+            self.thumbnail = Some(thumbnail);
+            self.preview_requested = false;
+        }
+    }
 }
 
 /// A cursor bitmap in BGRA with alpha from the RFB mask, and its hotspot.
@@ -68,4 +85,31 @@ pub struct Cursor {
     pub hot_x: u32,
     pub hot_y: u32,
     pub pixels: Vec<u8>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn preview_requests_wait_for_published_pixels() {
+        let mut frame = Framebuffer {
+            preview_requested: true,
+            ..Default::default()
+        };
+        // Without pixels the request stays pending instead of sampling emptiness.
+        frame.publish_preview();
+        assert!(frame.preview_requested);
+        assert!(frame.thumbnail.is_none());
+        frame.width = 2;
+        frame.height = 1;
+        frame.pixels = vec![1, 2, 3, 4, 5, 6, 7, 8];
+        frame.publish_preview();
+        assert!(!frame.preview_requested);
+        let thumbnail = frame.thumbnail.take().expect("sampled preview");
+        assert_eq!(thumbnail.dimensions(), (2, 1));
+        // A delivered preview is only rebuilt once the viewer asks again.
+        frame.publish_preview();
+        assert!(frame.thumbnail.is_none());
+    }
 }

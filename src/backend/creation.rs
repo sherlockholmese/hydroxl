@@ -321,7 +321,7 @@ pub fn import(
     // Refuse to redefine an existing machine through the import flow.
     let names = virsh(connection, &["list", "--all", "--name"])
         .context("Could not check the library for a machine with this name.")?;
-    if names.lines().any(|existing| existing == name) {
+    if names.lines().any(|existing| existing.trim().eq_ignore_ascii_case(name.trim())) {
         bail!("A machine with this name already exists. Rename it in the XML first.");
     }
     if let Some(uuid) =

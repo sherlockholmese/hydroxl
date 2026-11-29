@@ -16,6 +16,9 @@ impl Render for DisplayView {
         let (dimensions, scaling) = (self.size, self.scaling);
         let performance = self.performance.clone().filter(|_| self.state == Some(State::Running));
         let revision = self.frame_revision;
+        // File drops arrive as window events; the surface registers while it paints.
+        let file_drop =
+            cx.listener(|this, event: &FileDropEvent, _, cx| this.on_file_drop(event, cx));
         let surface = div()
             .id("guest-display")
             .relative()
@@ -26,7 +29,20 @@ impl Render for DisplayView {
             .bg(gpui_kit::black())
             .track_focus(&self.focus)
             .when(self.captured, |surface| surface.key_context(CAPTURED_KEY_CONTEXT))
-            .child(canvas(move |b, _, _| bounds.set(b), |_, _, _, _| {}).absolute().size_full())
+            .child(
+                canvas(
+                    move |b, _, _| bounds.set(b),
+                    move |_, _, window, _| {
+                        window.on_mouse_event(move |event: &FileDropEvent, phase, window, cx| {
+                            if phase == DispatchPhase::Bubble {
+                                file_drop(event, window, cx);
+                            }
+                        });
+                    },
+                )
+                .absolute()
+                .size_full(),
+            )
             .when_some(self.image, |this, image| {
                 this.child(
                     canvas(
@@ -60,6 +76,29 @@ impl Render for DisplayView {
             })
             .when(self.performance.is_some(), |surface| surface.child(self.performance_overlay(p)))
             .children(self.cursor_overlay())
+            .when(self.drop_files.is_some(), |surface| {
+                // A drag is live: highlight the guest image as the drop target.
+                surface.child(
+                    h_flex()
+                        .absolute()
+                        .size_full()
+                        .items_center()
+                        .justify_center()
+                        .border_2()
+                        .border_color(p.positive)
+                        .child(
+                            div()
+                                .bg(p.canvas)
+                                .text_color(p.text)
+                                .border_1()
+                                .border_color(p.border)
+                                .rounded_md()
+                                .px_4()
+                                .py_2()
+                                .child("Drop to copy to the guest's shared folder"),
+                        ),
+                )
+            })
             .when_some(self.status.clone(), |this, status| {
                 this.child(
                     h_flex()

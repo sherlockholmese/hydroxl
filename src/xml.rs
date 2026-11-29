@@ -47,6 +47,15 @@ pub(crate) fn apply_edits(xml: &mut String, mut edits: Vec<(Range<usize>, String
     edits.sort_by(|(left, _), (right, _)| {
         right.start.cmp(&left.start).then(right.end.cmp(&left.end))
     });
+    // Insertions that share a position apply last-listed first, so the
+    // first-listed edit lands first in the document.
+    let mut group = 0;
+    for at in 0..=edits.len() {
+        if at == edits.len() || edits[at].0 != edits[group].0 {
+            edits[group..at].reverse();
+            group = at;
+        }
+    }
     let mut end = xml.len();
     for (range, _) in &edits {
         ensure!(
@@ -87,5 +96,12 @@ mod tests {
             apply_edits(&mut xml, vec![(0..26, String::new()), (9..16, String::new())]).is_err()
         );
         assert_eq!(xml, original);
+    }
+
+    #[test]
+    fn same_position_insertions_keep_their_listed_order() {
+        let mut xml = "<devices></devices>".to_owned();
+        apply_edits(&mut xml, vec![(9..9, "<first/>".into()), (9..9, "<second/>".into())]).unwrap();
+        assert_eq!(xml, "<devices><first/><second/></devices>");
     }
 }

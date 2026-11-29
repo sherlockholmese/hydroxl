@@ -29,6 +29,30 @@ pub(super) fn screenshot(c: Connection, id: &str, destination: &Path) -> Result<
     Ok(())
 }
 
+/// A downscaled preview of the guest display, for the details well. The frame is
+/// sampled to the thumbnail size before saving, so a 4K guest never costs a 4K PNG.
+pub(super) fn preview(c: Connection, id: &str, destination: &Path) -> Result<()> {
+    let raw = tempfile::NamedTempFile::new().context("Could not create a temporary screenshot.")?;
+    backend::virsh(c, &["screenshot", id, "--file", path_text(raw.path())?])
+        .context("Could not capture the guest display.")?;
+    let image = image::ImageReader::open(raw.path())?
+        .with_guessed_format()?
+        .decode()
+        .context("Could not read the captured display image.")?;
+    let frame = image.to_rgba8();
+    let sampled = crate::display::thumbnail::sample(frame.width(), frame.height(), frame.as_raw())
+        .map(image::DynamicImage::ImageRgba8)
+        .unwrap_or(image);
+    let mut staged = crate::files::stage(destination)
+        .context("Could not create a preview file in the temporary folder.")?;
+    sampled
+        .write_to(staged.as_file_mut(), image::ImageFormat::Png)
+        .context("Could not encode the preview as PNG.")?;
+    staged.as_file().sync_all().context("Could not finish writing the preview.")?;
+    staged.persist(destination).context("Could not save the preview.")?;
+    Ok(())
+}
+
 /// Writes guest memory to `path` without stopping the guest. The file is created
 /// private to the user because memory contents are sensitive.
 pub(super) fn apply_memory_dump(

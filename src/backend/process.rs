@@ -329,9 +329,22 @@ fn run_with_timeout(
             }
             // A hung or privileged child may take longer to exit. Reap it away from the caller.
             if !matches!(child.try_wait(), Ok(Some(_))) {
-                let _ = thread::Builder::new()
-                    .name("command-cleanup".into())
-                    .spawn(move || child.wait());
+                // If no cleanup thread can be started, reap here so the child leaves no zombie.
+                let (sent, reaped) = std::sync::mpsc::channel::<std::process::Child>();
+                match thread::Builder::new().name("command-cleanup".into()).spawn(move || {
+                    if let Ok(mut child) = reaped.recv() {
+                        let _ = child.wait();
+                    }
+                }) {
+                    Ok(_) => {
+                        if let Err(mut undelivered) = sent.send(child) {
+                            let _ = undelivered.0.wait();
+                        }
+                    }
+                    Err(_) => {
+                        let _ = child.wait();
+                    }
+                }
             }
             return Err(error);
         }

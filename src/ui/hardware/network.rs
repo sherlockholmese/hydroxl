@@ -5,9 +5,10 @@ use crate::theme::Palette;
 use crate::ui::primitives::{caption, notice, section, setting as setting_row};
 use crate::workflows::{self, DeviceAction, HardwareDraft};
 use gpui_kit::assets::IconName as Glyph;
+use gpui_kit::component::input::{Input, InputState};
 use gpui_kit::component::menu::{DropdownMenu, PopupMenuItem};
 use gpui_kit::component::{button::*, *};
-use gpui_kit::{prelude::*, *};
+use gpui_kit::{Entity, prelude::*, *};
 
 impl Workspace {
     pub(super) fn network(
@@ -48,6 +49,9 @@ impl Workspace {
             let title = format!("Network card {}", i + 1);
             let weak = cx.entity().downgrade();
             let busy = self.busy();
+            // Cards are found by their saved MAC at click time: a background refresh can
+            // change the list between the render that built a control and its click.
+            let renew_mac = nic.mac.clone();
             let card_menu = Button::new(("nic-actions", i))
                 .ghost()
                 .small()
@@ -57,13 +61,20 @@ impl Workspace {
                 .dropdown_menu_with_anchor(Anchor::TopRight, move |menu, _, _| {
                     let renew = {
                         let weak = weak.clone();
+                        let renew_mac = renew_mac.clone();
                         PopupMenuItem::new("New MAC address")
                             .icon(crate::ui::primitives::glyph("refresh-cw"))
                             .disabled(busy)
                             .on_click(move |_, _, cx| {
                                 let _ = weak.update(cx, |this, cx| {
                                     this.edit_hardware(
-                                        |d| d.nics[i].new_mac = crate::operations::random_mac(),
+                                        |d| {
+                                            if let Some(nic) =
+                                                d.nics.iter_mut().find(|n| n.mac == renew_mac)
+                                            {
+                                                nic.new_mac = crate::operations::random_mac();
+                                            }
+                                        },
                                         cx,
                                     )
                                 });
@@ -127,10 +138,14 @@ impl Workspace {
                             _ => 0,
                         },
                         editable,
-                        move |d, pick| {
-                            let nic = &mut d.nics[i];
-                            nic.kind = ["user", "network", "bridge"][pick].into();
-                            nic.source.clear();
+                        {
+                            let mac = nic.mac.clone();
+                            move |d, pick| {
+                                if let Some(nic) = d.nics.iter_mut().find(|n| n.mac == mac) {
+                                    nic.kind = ["user", "network", "bridge"][pick].into();
+                                    nic.source.clear();
+                                }
+                            }
                         },
                         cx,
                     ),
@@ -141,6 +156,7 @@ impl Workspace {
                     } else {
                         self.details.bridges.clone()
                     };
+                    let mac = nic.mac.clone();
                     g.child(setting(
                         if nic.kind == "network" {
                             "Network"
@@ -152,7 +168,11 @@ impl Workspace {
                             options,
                             &nic.source,
                             editable,
-                            move |d, v| d.nics[i].source = v,
+                            move |d, v| {
+                                if let Some(nic) = d.nics.iter_mut().find(|n| n.mac == mac) {
+                                    nic.source = v;
+                                }
+                            },
                             cx,
                         ),
                     ))
@@ -164,11 +184,30 @@ impl Workspace {
                         workflows::NIC_MODELS,
                         &nic.model,
                         editable,
-                        move |d, v| d.nics[i].model = v,
+                        {
+                            let mac = nic.mac.clone();
+                            move |d, v| {
+                                if let Some(nic) = d.nics.iter_mut().find(|n| n.mac == mac) {
+                                    nic.model = v;
+                                }
+                            }
+                        },
+                        cx,
+                    ),
+                ))
+                .child(setting(
+                    "Bandwidth",
+                    self.bandwidth_control(
+                        &machine.id,
+                        &nic.mac,
+                        nic.bandwidth_in,
+                        nic.bandwidth_out,
+                        editable,
                         cx,
                     ),
                 ))
                 .when(nic.kind != "user", |g| {
+                    let mac = nic.mac.clone();
                     g.child(setting(
                         "Isolated",
                         self.switch(
@@ -176,7 +215,11 @@ impl Workspace {
                             "Isolate from other guests",
                             nic.isolated,
                             editable,
-                            move |d, on| d.nics[i].isolated = on,
+                            move |d, on| {
+                                if let Some(nic) = d.nics.iter_mut().find(|n| n.mac == mac) {
+                                    nic.isolated = on;
+                                }
+                            },
                             cx,
                         ),
                     ))
@@ -235,6 +278,71 @@ impl Workspace {
                         }
                         menu
                     }),
+            )
+            .into_any_element()
+    }
+
+    /// The card's bandwidth limits, typed in MiB/s; an empty field means unlimited.
+    /// The fields are made in the workspace's poll, keyed by machine and MAC.
+    fn bandwidth_control(
+        &self,
+        id: &str,
+        mac: &str,
+        bandwidth_in: u32,
+        bandwidth_out: u32,
+        editable: bool,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let p = Palette::get(cx);
+        let Some((inbound, outbound)) = self.bandwidth_inputs.get(&(id.into(), mac.into())) else {
+            return caption("Loading", p).into_any_element();
+        };
+        // A field disagrees only until the next tick brings it back in step.
+        let shown =
+            |input: &Entity<InputState>| input.read(cx).value().trim().parse::<u32>().unwrap_or(0);
+        if shown(inbound) != bandwidth_in || shown(outbound) != bandwidth_out {
+            let summary = if bandwidth_in == 0 && bandwidth_out == 0 {
+                "Unlimited".to_owned()
+            } else {
+                format!("{} in / {} out MiB/s", bandwidth_in, bandwidth_out)
+            };
+            return caption(summary, p).into_any_element();
+        }
+        h_flex()
+            .gap_4()
+            .child(self.bandwidth_field("Bandwidth in (MiB/s)", inbound, editable, cx))
+            .child(self.bandwidth_field("Bandwidth out (MiB/s)", outbound, editable, cx))
+            .into_any_element()
+    }
+
+    /// One typed bandwidth field, in the memory field's shape.
+    fn bandwidth_field(
+        &self,
+        label: &'static str,
+        input: &Entity<InputState>,
+        enabled: bool,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let p = Palette::get(cx);
+        v_flex()
+            .flex_1()
+            .min_w_0()
+            .gap_1()
+            .child(caption(label, p))
+            .child(
+                h_flex()
+                    .h(px(32.))
+                    .rounded_md()
+                    .border_1()
+                    .border_color(cx.theme().input)
+                    .overflow_hidden()
+                    .child(
+                        Input::new(input)
+                            .appearance(false)
+                            .small()
+                            .aria_label(label)
+                            .disabled(!enabled),
+                    ),
             )
             .into_any_element()
     }

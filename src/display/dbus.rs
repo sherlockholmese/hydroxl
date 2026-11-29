@@ -537,6 +537,8 @@ impl Listener {
                 frame.pixels = pixels;
                 frame.damage_all();
                 frame.generation += 1;
+                // The viewer asks here; sampling off the UI thread keeps it light.
+                frame.publish_preview();
             }
             Err(error) if !gpu => {
                 frame.closed = Some(format!("Could not import the QEMU scanout. {error:#}"));
@@ -595,6 +597,8 @@ impl Listener {
             frame.mark_damage(Damage::new(x as usize, y as usize, width as usize, height as usize));
         }
         frame.generation += 1;
+        // The viewer asks here; sampling on this connection's thread keeps the UI light.
+        frame.publish_preview();
         Ok(())
     }
 }

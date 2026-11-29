@@ -1,4 +1,4 @@
-use super::support::{attach, editable, esc, path_text, stamp, stopped, valid_target};
+use super::support::{attach, editable, esc, path_text, stamp, valid_target};
 use super::{Operation, execute};
 use crate::backend::{self, Connection, Machine};
 use anyhow::{Context, Result, bail};
@@ -162,7 +162,7 @@ pub(super) fn apply_new_disk(
 pub(super) fn apply_detach_disk(c: Connection, machine: &Machine, target: String) -> Result<()> {
     let id = machine.id.as_str();
     valid_target(&target)?;
-    stopped(c, id)?;
+    editable(c, id)?;
     backend::virsh(c, &["detach-disk", id, &target, "--config"])?;
     Ok(())
 }

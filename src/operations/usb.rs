@@ -1,5 +1,5 @@
-use super::support::temporary_xml;
-use crate::backend::{self, Connection, Machine, State};
+use super::support::{editable, temporary_xml};
+use crate::backend::{self, Connection, Machine};
 use anyhow::{Context, Result};
 use std::fs;
 
@@ -32,12 +32,17 @@ pub(super) fn usb(
 ) -> Result<()> {
     let bus: u16 = bus.parse().context("Use a numeric USB bus.")?;
     let device: u16 = device.parse().context("Use a numeric USB device.")?;
-    let mode = if machine.state == State::Stopped {
-        "--config"
+    // The recorded state can be stale; a live dumpxml names the guest currently running.
+    let live = backend::virsh(c, &["dumpxml", &machine.id]).is_ok_and(|xml| {
+        roxmltree::Document::parse(&xml)
+            .is_ok_and(|doc| doc.root_element().attribute("id").is_some())
+    });
+    if live {
+        change_usb(c, &machine.id, bus, device, "--live", attach)
     } else {
-        "--live"
-    };
-    change_usb(c, &machine.id, bus, device, mode, attach)
+        editable(c, &machine.id)?;
+        change_usb(c, &machine.id, bus, device, "--config", attach)
+    }
 }
 
 fn change_usb(

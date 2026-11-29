@@ -6,12 +6,27 @@ pub struct Snapshot {
     pub state: String,
     pub parent: Option<String>,
 }
+#[derive(Clone, Debug, PartialEq)]
+pub struct NicChange {
+    pub mac: String,
+    /// `user`, `network` or `bridge`.
+    pub kind: String,
+    /// Network or bridge name; empty for user mode.
+    pub source: String,
+    pub model: String,
+    pub new_mac: String,
+    pub isolated: bool,
+    /// Inbound and outbound limits in MiB/s. `None` or zero values keep the card unlimited.
+    pub bandwidth: Option<(u64, u64)>,
+}
 #[derive(Clone, Debug)]
 pub struct Device {
     pub label: String,
     pub kind: String,
     pub target: String,
     pub source: String,
+    /// Image format from the drive's `<driver type>`, when set; `None` for other devices.
+    pub format: Option<String>,
     pub xml: String,
 }
 #[derive(Debug, Default)]
@@ -20,6 +35,8 @@ pub struct Details {
     pub devices: Vec<Device>,
     pub xml: String,
     pub snapshot_error: Option<String>,
+    /// A recent capture of the guest display. One fixed file per machine, overwritten by
+    /// each capture and reused across refreshes, so it is never deleted while in use.
     pub preview: Option<PathBuf>,
     /// libvirt virtual networks and host bridges a network card can attach to.
     pub networks: Vec<String>,
@@ -31,14 +48,6 @@ pub struct Details {
     pub neptune_ready: bool,
 }
 
-impl Drop for Details {
-    fn drop(&mut self) {
-        if let Some(path) = &self.preview {
-            let _ = std::fs::remove_file(path);
-        }
-    }
-}
-
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DisplaySettings {
     pub model: String,
@@ -46,6 +55,8 @@ pub struct DisplaySettings {
     pub accel3d: bool,
     pub sound: String,
     pub clipboard: bool,
+    /// Whether the guest may record from a host capture backend.
+    pub microphone: bool,
     /// Video memory in MiB; 0 keeps the model default.
     pub vram: u32,
 }
@@ -62,7 +73,7 @@ pub enum Operation {
     /// Per-device boot order, see `boot::apply_boot_order`.
     BootOrder(Vec<String>),
     Platform(super::platform::Platform),
-    Nic(super::platform::NicChange),
+    Nic(NicChange),
     DiskInterface {
         target: String,
         new_target: String,
@@ -151,6 +162,12 @@ pub enum Operation {
         source: String,
     },
     Share(super::ShareConfig),
+    /// Copies files dragged into the machine window to a shared folder's host directory.
+    DropFiles {
+        /// Mount tag of the receiving share; `None` picks the first writable share.
+        tag: Option<String>,
+        paths: Vec<PathBuf>,
+    },
     /// Retargets a stopped machine at another CPU architecture.
     Architecture(String),
     /// libosinfo URI of the guest operating system; empty clears it.
@@ -207,6 +224,7 @@ impl Details {
             kind: "disk".into(),
             target: target.into(),
             source,
+            format: Some("qcow2".into()),
             xml: String::new(),
         };
         let mut devices = vec![
@@ -220,6 +238,7 @@ impl Details {
                 } else {
                     "Empty".into()
                 },
+                format: None,
                 xml: String::new(),
             },
             Device {
@@ -227,6 +246,7 @@ impl Details {
                 kind: "network".into(),
                 target: "52:54:00:3a:9e:41".into(),
                 source: "Shared network".into(),
+                format: None,
                 xml: String::new(),
             },
         ];
@@ -236,6 +256,7 @@ impl Details {
                 kind: "share".into(),
                 target: "Projects".into(),
                 source: "~/Projects".into(),
+                format: None,
                 xml: String::new(),
             });
         }
@@ -393,6 +414,9 @@ impl Operation {
                 ..
             } => "Network saved".into(),
             Self::Share(share) => format!("Sharing {}", share.tag),
+            Self::DropFiles {
+                ..
+            } => "Files copied to the shared folder".into(),
             Self::Architecture(arch) => format!("Architecture set to {arch}"),
             Self::OperatingSystem(uri) => {
                 if uri.is_empty() {

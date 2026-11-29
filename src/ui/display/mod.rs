@@ -7,17 +7,19 @@ mod render;
 mod toolbar;
 mod window;
 
-use crate::app::Workspace;
+use crate::app::{Job, Workspace};
 use crate::backend::{Connection, DisplayTarget, Machine, State};
 use crate::display::frame_stats::{FrameRates, FrameStats};
 use crate::display::geometry::Scaling;
 use crate::display::scanout;
 use crate::display::session::Session;
 use crate::display::{frame::Cursor, vnc::Endpoint};
+use crate::operations::Operation;
 use gpui_kit::{prelude::*, *};
 use std::{
     cell::{Cell, RefCell},
     future::{Future, poll_fn},
+    path::PathBuf,
     pin::Pin,
     rc::Rc,
     sync::{Arc, mpsc},
@@ -68,6 +70,8 @@ pub(crate) struct DisplayView {
     /// Host USB devices this window redirected, by (bus, address), so the menu shows which
     /// are connected.
     usb_attached: std::collections::HashSet<(u8, u8)>,
+    /// Files dragged over the display, copied to the guest when they are dropped.
+    drop_files: Option<Vec<PathBuf>>,
     toolbar_revealed: bool,
     /// The fullscreen toolbar sliding down from, and back into, the top edge.
     toolbar_presence: crate::theme::motion::Presence,
@@ -227,6 +231,7 @@ impl DisplayView {
             connection,
             toolbar_pinned,
             usb_attached: Default::default(),
+            drop_files: None,
             toolbar_revealed: false,
             toolbar_presence: crate::theme::motion::Presence::new(false),
             toolbar_menu_open: false,
@@ -484,6 +489,11 @@ impl DisplayView {
         self.clipboard_from_host = false;
         self.generation = u64::MAX;
         self.cursor_generation = 0;
+        // USB redirection belongs to the session; a new one starts unredirected.
+        self.usb_attached.clear();
+        // A drag from before the reconnect never carries into the new session, and
+        // the new session starts on its first monitor.
+        self.drop_files = None;
         if let Some((cursor, _)) = self.cursor.take() {
             cx.drop_image(cursor, Some(window));
         }
@@ -584,6 +594,63 @@ impl DisplayView {
             window.drop_texture(image);
         }
         self.gpu_image = false;
+        self.drop_files = None;
+    }
+
+    /// Switches the viewer to another monitor. The session publishes its own
+    /// selection; the viewer drops stale frame state from the previous one.
+    fn select_monitor(&mut self, monitor: u32, cx: &mut Context<Self>) {
+        // The next frame is a different surface: copy it whole, not by damage.
+        self.generation = u64::MAX;
+        self.gpu_stale = true;
+        self.guest_resize = None;
+        if let Some(session) = &self.session {
+            session.select_monitor(monitor);
+        }
+        cx.notify();
+    }
+
+    /// Files dragged onto the display. Entered offers the paths, Submit copies them
+    /// into the guest's shared folder, and Exited or Ended clears the affordance.
+    fn on_file_drop(&mut self, event: &FileDropEvent, cx: &mut Context<Self>) {
+        match event {
+            FileDropEvent::Entered {
+                paths,
+                ..
+            } => {
+                self.drop_files = Some(paths.paths().to_vec());
+                cx.notify();
+            }
+            FileDropEvent::Pending {
+                ..
+            } => {}
+            FileDropEvent::Submit {
+                position,
+            } => {
+                if let Some(paths) = self.drop_files.take() {
+                    if self.bounds.get().contains(position) {
+                        self.run(
+                            |machine| {
+                                Job::Operation(
+                                    machine,
+                                    Operation::DropFiles {
+                                        tag: None,
+                                        paths,
+                                    },
+                                )
+                            },
+                            cx,
+                        );
+                    }
+                    cx.notify();
+                }
+            }
+            FileDropEvent::Exited | FileDropEvent::Ended => {
+                if self.drop_files.take().is_some() {
+                    cx.notify();
+                }
+            }
+        }
     }
 
     fn machine(&self, cx: &App) -> Option<Machine> {
