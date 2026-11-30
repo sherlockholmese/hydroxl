@@ -1,6 +1,7 @@
 use super::primitives::{MENU_MIN_WIDTH, glyph};
 use crate::app::{Job, Workspace};
 use crate::backend::{Action, Machine, State};
+use crate::operations::Operation;
 use crate::theme::Palette;
 use crate::workflows;
 use gpui_kit::assets::IconName;
@@ -127,6 +128,8 @@ impl Workspace {
                         let _ = weak.update(cx, |this, cx| {
                             if matches!(action, workflows::MachineAction::ViewLog) {
                                 this.show_log(&machine, window, cx);
+                            } else if matches!(action, workflows::MachineAction::SendFiles) {
+                                this.send_files(&machine, window, cx);
                             } else if let Some(form) = workflows::action_form(
                                 action,
                                 &machine,
@@ -163,6 +166,46 @@ fn power_actions(m: &Machine) -> Vec<(&'static str, IconName, Action)> {
 }
 
 impl Workspace {
+    /// Sends files chosen in a host dialog into the machine's shared folder: the menu
+    /// path for the copy dragging onto the display already performs.
+    pub(crate) fn send_files(
+        &mut self,
+        machine: &Machine,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.demo {
+            self.error = Some("Choose a live connection in Preferences to make changes.".into());
+            cx.notify();
+            return;
+        }
+        let machine = machine.clone();
+        cx.spawn_in(window, async move |workspace, cx| {
+            let files = rfd::AsyncFileDialog::new()
+                .set_title(format!("Send files to {}", machine.name))
+                .pick_files()
+                .await;
+            let Some(files) = files.filter(|files| !files.is_empty()) else {
+                return;
+            };
+            let paths = files.iter().map(|file| file.path().to_owned()).collect();
+            let _ = workspace.update(cx, |workspace, cx| {
+                workspace.begin(
+                    Job::Operation(
+                        machine,
+                        Operation::DropFiles {
+                            tag: None,
+                            paths,
+                        },
+                    ),
+                    None,
+                    cx,
+                );
+            });
+        })
+        .detach();
+    }
+
     /// The machine's QEMU log, read in place. A viewer that never depends on which
     /// application the desktop associates with plain text.
     pub(crate) fn show_log(&self, machine: &Machine, window: &mut Window, cx: &mut Context<Self>) {

@@ -6,6 +6,7 @@ pub enum MachineAction {
     DiscardState,
     Disposable,
     Console,
+    SendFiles,
     Screenshot,
     MemoryDump,
     GuestTools,
@@ -69,6 +70,7 @@ pub fn machine_actions(m: &Machine) -> Vec<ActionEntry> {
         ),
         // Inside the guest
         (MachineAction::Console, "Serial console", "square-terminal", 1, running, false),
+        (MachineAction::SendFiles, "Send files…", "file-up", 1, running, false),
         (MachineAction::Screenshot, "Save screenshot…", "camera", 1, running, false),
         (MachineAction::MemoryDump, "Save memory dump…", "cpu", 1, running, false),
         (

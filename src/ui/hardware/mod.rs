@@ -199,29 +199,41 @@ impl Workspace {
                 } else {
                     &["VNC", "SPICE"]
                 };
-                self.segmented_with(
-                    "viewer",
-                    options,
-                    selected,
-                    editable || (!self.busy() && !d.local_dbus && !d.accel3d),
-                    move |this, i, cx| {
-                        if editable {
-                            this.edit_hardware(
-                                |d| {
-                                    d.local_dbus = i == 2;
-                                    if i == 0 {
-                                        d.accel3d = false;
-                                    }
-                                },
-                                cx,
-                            );
-                        }
-                        if i != 2 {
-                            this.set_spice_viewer(id.clone(), i == 1, cx);
-                        }
-                    },
-                    cx,
-                )
+                // What the chosen viewer cannot do, beside the choice it constrains.
+                let limits = if selected == 2 {
+                    "Local peer-to-peer on this computer. Applies with Save."
+                } else if selected == 1 {
+                    "2D displays can tear at high resolutions."
+                } else {
+                    "No sound and no USB redirection."
+                };
+                v_flex()
+                    .gap_1()
+                    .child(self.segmented_with(
+                        "viewer",
+                        options,
+                        selected,
+                        editable || (!self.busy() && !d.local_dbus && !d.accel3d),
+                        move |this, i, cx| {
+                            if editable {
+                                this.edit_hardware(
+                                    |d| {
+                                        d.local_dbus = i == 2;
+                                        if i == 0 {
+                                            d.accel3d = false;
+                                        }
+                                    },
+                                    cx,
+                                );
+                            }
+                            if i != 2 {
+                                this.set_spice_viewer(id.clone(), i == 1, cx);
+                            }
+                        },
+                        cx,
+                    ))
+                    .child(caption(limits, p))
+                    .into_any_element()
             }))
             .child(setting("Displays", self.heads_toggle(d.heads, editable, cx)))
             .child(setting(

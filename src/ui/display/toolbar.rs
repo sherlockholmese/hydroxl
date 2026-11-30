@@ -79,6 +79,16 @@ impl DisplayView {
         let _ = self.workspace.update(cx, |w, cx| w.begin(job, None, cx));
     }
 
+    /// Sends files chosen in a host dialog into the machine's shared folder: the menu
+    /// path for the copy dropping files on the display already performs.
+    pub(super) fn send_files(&self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(machine) = self.machine(cx) {
+            let _ = self
+                .workspace
+                .update(cx, |workspace, cx| workspace.send_files(&machine, window, cx));
+        }
+    }
+
     fn power(&self, action: Action, window: &Window, cx: &mut Context<Self>) {
         let source = ActionSource::Viewer(window.window_handle());
         self.run(|machine| Job::Action(machine, action, source), cx);
@@ -308,30 +318,43 @@ impl DisplayView {
                         })
                 };
                 let view = view.clone();
-                menu.separator().item(copy).item(
-                    PopupMenuItem::new("Type clipboard text")
-                        .icon(glyph("clipboard-paste"))
-                        .on_click(move |_, window, cx| {
-                            let Some(text) = cx.read_from_clipboard().and_then(|item| item.text())
-                            else {
-                                window.push_notification("The clipboard has no text.", cx);
-                                return;
-                            };
-                            let _ = view.update(cx, |view, cx| {
-                                view.run(
-                                    |m| {
-                                        Job::Operation(
-                                            m,
-                                            Operation::Guest(crate::operations::GuestSetup::Type(
-                                                text,
-                                            )),
-                                        )
-                                    },
-                                    cx,
-                                )
-                            });
-                        }),
-                )
+                let send = {
+                    let view = view.clone();
+                    PopupMenuItem::new("Send files…").icon(glyph("file-up")).on_click(
+                        move |_, window, cx| {
+                            let _ = view.update(cx, |view, cx| view.send_files(window, cx));
+                        },
+                    )
+                };
+                let view = view.clone();
+                menu.separator()
+                    .item(copy)
+                    .item(
+                        PopupMenuItem::new("Type clipboard text")
+                            .icon(glyph("clipboard-paste"))
+                            .on_click(move |_, window, cx| {
+                                let Some(text) =
+                                    cx.read_from_clipboard().and_then(|item| item.text())
+                                else {
+                                    window.push_notification("The clipboard has no text.", cx);
+                                    return;
+                                };
+                                let _ = view.update(cx, |view, cx| {
+                                    view.run(
+                                        |m| {
+                                            Job::Operation(
+                                                m,
+                                                Operation::Guest(
+                                                    crate::operations::GuestSetup::Type(text),
+                                                ),
+                                            )
+                                        },
+                                        cx,
+                                    )
+                                });
+                            }),
+                    )
+                    .item(send)
             })
             .on_open_change(track_menu.clone());
         let scaling = {
