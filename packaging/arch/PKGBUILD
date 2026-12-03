@@ -62,14 +62,19 @@ build() {
   cd "$startdir/../.."
   CARGO_ENCODED_RUSTFLAGS="${rustflags[*]}" \
     HYDROXL_QEMU_BUILD_PREFIX=/usr/lib/hydroxl/neptune \
-    HYDROXL_QEMU_DESTDIR="$srcdir/neptune-stage" \
+    HYDROXL_QEMU_DESTDIR="$(_neptune_stage)" \
     HYDROXL_QEMU_ARCHIVE_CACHE="$srcdir" \
     cargo build --release --frozen \
-    --target "$CARCH-unknown-linux-gnu" --target-dir "$srcdir/target"
+    --target "$CARCH-unknown-linux-gnu" --target-dir "$(_target_dir)"
 }
 
 package() {
   cd "$startdir/../.."
-  packaging/stage.sh "$srcdir/target/$CARCH-unknown-linux-gnu/release/hydroxl" \
-    "$srcdir/neptune-stage" "$pkgdir"
+  packaging/stage.sh "$(_target_dir)/$CARCH-unknown-linux-gnu/release/hydroxl" \
+    "$(_neptune_stage)" "$pkgdir"
 }
+
+# makepkg empties $srcdir on every run. CI points these outside it to keep its caches;
+# build-neptune.sh reuses a kept Neptune stage only when its stamp matches.
+_neptune_stage() { printf '%s' "${HYDROXL_NEPTUNE_STAGE:-$srcdir/neptune-stage}"; }
+_target_dir() { printf '%s' "${HYDROXL_TARGET_DIR:-$srcdir/target}"; }

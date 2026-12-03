@@ -11,8 +11,15 @@ fi
 repo=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
 stage=$(realpath -m "$1")
 work="$repo/target/package"
-neptune="$work/neptune-stage"
-rm -rf -- "$stage" "$neptune"
+# HYDROXL_NEPTUNE_STAGE keeps a Neptune stage between builds, as CI's cache does.
+# build-neptune.sh reuses it only when its stamp matches the current sources.
+if [[ -n ${HYDROXL_NEPTUNE_STAGE:-} ]]; then
+    neptune=$(realpath -m "$HYDROXL_NEPTUNE_STAGE")
+else
+    neptune="$work/neptune-stage"
+    rm -rf -- "$neptune"
+fi
+rm -rf -- "$stage"
 mkdir -p "$work"
 
 cd "$repo"

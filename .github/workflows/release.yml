@@ -1,6 +1,11 @@
 # Builds Arch, Debian and RPM packages on their own distributions (the bundled
 # Neptune QEMU links against each one's system libraries) and attaches them to
 # the GitHub release for the pushed tag.
+#
+# Neptune (QEMU and its GPU stack) dominates build time. Each distribution caches
+# its Neptune stage keyed on Neptune's sources and the installed build dependency
+# versions, so a release that changes neither reuses it; build-neptune.sh checks
+# its own stamp before trusting a stage. rust-cache keeps the Cargo dependencies.
 name: Release
 
 on:
@@ -49,9 +54,36 @@ jobs:
           useradd --create-home builder
           echo 'builder ALL=(ALL) NOPASSWD: ALL' > /etc/sudoers.d/builder
           chown -R builder: "$GITHUB_WORKSPACE"
+      - id: deps
+        name: Install build dependencies
+        working-directory: packaging/arch
+        run: |
+          mapfile -t deps < <(sudo -u builder makepkg --printsrcinfo \
+            | sed -n 's/^\t\(make\)\?depends = \([^<>=:]*\).*/\2/p')
+          pacman -S --noconfirm --needed "${deps[@]}"
+          echo "hash=$(pacman -Q "${deps[@]}" 2>/dev/null | sha256sum | cut -c1-16)" >> "$GITHUB_OUTPUT"
+      - name: Cache Neptune and its source archives
+        uses: actions/cache@v4
+        with:
+          path: |
+            .neptune-stage
+            packaging/arch/*.tar.*
+            packaging/arch/*.zip
+          key: neptune-arch-${{ hashFiles('scripts/neptune-sources.txt', 'scripts/build-neptune.sh', 'scripts/triton/**', 'patches/neptune/**') }}-${{ steps.deps.outputs.hash }}
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: ". -> .cargo-target"
+          cache-directories: /home/builder/.cargo/registry
+      - name: Hand cached files to the build user
+        run: |
+          chown -R builder: "$GITHUB_WORKSPACE" /home/builder
       - name: Build the package
         working-directory: packaging/arch
-        run: sudo -u builder makepkg --syncdeps --noconfirm
+        run: |
+          sudo -u builder \
+            HYDROXL_NEPTUNE_STAGE="$GITHUB_WORKSPACE/.neptune-stage" \
+            HYDROXL_TARGET_DIR="$GITHUB_WORKSPACE/.cargo-target" \
+            makepkg --syncdeps --noconfirm
       - uses: actions/upload-artifact@v4
         with:
           name: arch
@@ -63,7 +95,8 @@ jobs:
     runs-on: ubuntu-latest
     container: debian:trixie
     steps:
-      - name: Install build dependencies
+      - id: deps
+        name: Install build dependencies
         run: |
           apt-get update
           DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
@@ -78,6 +111,7 @@ jobs:
             libepoxy-dev libdrm-dev libgbm-dev libegl-dev libvulkan-dev libx11-dev \
             libxcb1-dev libxkbcommon-dev libxkbcommon-x11-dev libwayland-dev \
             libfontconfig-dev libfreetype-dev libbz2-dev zlib1g-dev libssl-dev wine64-tools
+          echo "hash=$(dpkg-query -W -f='${Package} ${Version}\n' | sha256sum | cut -c1-16)" >> "$GITHUB_OUTPUT"
       - name: Install Rust
         run: |
           curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal
@@ -87,7 +121,15 @@ jobs:
         run: |
           curl -sSfL "https://github.com/goreleaser/nfpm/releases/download/v${NFPM_VERSION}/nfpm_${NFPM_VERSION}_Linux_x86_64.tar.gz" \
             | tar -xz -C /usr/local/bin nfpm
+      - name: Cache Neptune
+        uses: actions/cache@v4
+        with:
+          path: .neptune-stage
+          key: neptune-deb-${{ hashFiles('scripts/neptune-sources.txt', 'scripts/build-neptune.sh', 'scripts/triton/**', 'patches/neptune/**') }}-${{ steps.deps.outputs.hash }}
+      - uses: Swatinem/rust-cache@v2
       - name: Build and stage
+        env:
+          HYDROXL_NEPTUNE_STAGE: ${{ github.workspace }}/.neptune-stage
         run: packaging/build-release.sh "$PWD/target/stage"
       - name: Package
         env:
@@ -106,7 +148,8 @@ jobs:
     runs-on: ubuntu-latest
     container: fedora:latest
     steps:
-      - name: Install build dependencies
+      - id: deps
+        name: Install build dependencies
         run: |
           dnf install -y \
             curl git patch gcc gcc-c++ make pkgconf-pkg-config meson ninja-build python3 python3-pyyaml \
@@ -120,6 +163,7 @@ jobs:
             mesa-libEGL-devel vulkan-loader-devel vulkan-headers libX11-devel libxcb-devel \
             libxkbcommon-devel libxkbcommon-x11-devel wayland-devel fontconfig-devel \
             freetype-devel bzip2-devel zlib-devel openssl-devel wine-devel
+          echo "hash=$(rpm -qa | sort | sha256sum | cut -c1-16)" >> "$GITHUB_OUTPUT"
       - name: Install Rust
         run: |
           curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal
@@ -129,7 +173,15 @@ jobs:
         run: |
           curl -sSfL "https://github.com/goreleaser/nfpm/releases/download/v${NFPM_VERSION}/nfpm_${NFPM_VERSION}_Linux_x86_64.tar.gz" \
             | tar -xz -C /usr/local/bin nfpm
+      - name: Cache Neptune
+        uses: actions/cache@v4
+        with:
+          path: .neptune-stage
+          key: neptune-rpm-${{ hashFiles('scripts/neptune-sources.txt', 'scripts/build-neptune.sh', 'scripts/triton/**', 'patches/neptune/**') }}-${{ steps.deps.outputs.hash }}
+      - uses: Swatinem/rust-cache@v2
       - name: Build and stage
+        env:
+          HYDROXL_NEPTUNE_STAGE: ${{ github.workspace }}/.neptune-stage
         run: packaging/build-release.sh "$PWD/target/stage"
       - name: Package
         env:
