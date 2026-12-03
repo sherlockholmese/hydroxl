@@ -16,9 +16,10 @@ impl Render for DisplayView {
         let (dimensions, scaling) = (self.size, self.scaling);
         let performance = self.performance.clone().filter(|_| self.state == Some(State::Running));
         let revision = self.frame_revision;
-        // File drops arrive as window events; the surface registers while it paints.
+        // Leaving the window ends a file drag without a drop; only these two
+        // reach file drop listeners, the rest arrive as an `ExternalPaths` drag.
         let file_drop =
-            cx.listener(|this, event: &FileDropEvent, _, cx| this.on_file_drop(event, cx));
+            cx.listener(|this, event: &FileDropEvent, _, cx| this.on_file_drag_end(event, cx));
         let surface = div()
             .id("guest-display")
             .relative()
@@ -28,6 +29,14 @@ impl Render for DisplayView {
             .overflow_hidden()
             .bg(gpui_kit::black())
             .track_focus(&self.focus)
+            .on_drag_move(cx.listener(|this, e: &DragMoveEvent<ExternalPaths>, _, cx| {
+                let paths =
+                    e.bounds.contains(&e.event.position).then(|| e.drag(cx).paths().to_vec());
+                this.on_file_drag(paths, cx);
+            }))
+            .on_drop(cx.listener(|this, paths: &ExternalPaths, _, cx| {
+                this.on_file_drop(paths, cx);
+            }))
             .when(self.captured, |surface| surface.key_context(CAPTURED_KEY_CONTEXT))
             .child(
                 canvas(

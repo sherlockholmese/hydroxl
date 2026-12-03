@@ -45,6 +45,11 @@ impl DisplayView {
             text.len(),
             self.clipboard_text.as_ref().map(String::len)
         );
+        crate::display::clip_log!(
+            "host clipboard {} bytes, last exchanged {:?} bytes",
+            text.len(),
+            self.clipboard_text.as_ref().map(String::len)
+        );
         if self.clipboard_text.as_ref() != Some(&text)
             || (force && self.clipboard_from_host && matches!(session.as_ref(), Session::Vnc(_)))
         {
@@ -112,6 +117,7 @@ impl DisplayView {
             self.clipboard_from_host = false;
             self.last_clipboard_poll = Some(Instant::now());
             crate::display::clip_log!("writing {} guest bytes to the host", text.len());
+            crate::display::clip_log!("writing {} guest bytes to the host", text.len());
             cx.write_to_clipboard(ClipboardItem::new_string(text));
             if self.copy_requested.take().is_some() {
                 window.push_notification("Guest clipboard copied", cx);
@@ -151,6 +157,7 @@ impl DisplayView {
             && self.clipboard_read.is_none()
         {
             self.guest_clipboard_seen = revision;
+            crate::display::clip_log!("guest revision {revision}, has text {has_text}");
             if has_text {
                 self.last_clipboard_poll = Some(Instant::now());
                 if !matches!(session, Session::Vnc(_)) {

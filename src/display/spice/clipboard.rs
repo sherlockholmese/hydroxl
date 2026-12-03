@@ -17,7 +17,9 @@ pub(super) unsafe extern "C" fn on_clipboard_request(
 ) -> c_int {
     let client = unsafe { &*data.cast::<Client>() };
     let offered = client.clipboard_offer.borrow().as_ref().map(String::len);
-    crate::display::clip_log!("guest requests selection {selection} type {kind}, offer {offered:?}");
+    crate::display::clip_log!(
+        "guest requests selection {selection} type {kind}, offer {offered:?}"
+    );
     if selection != CLIPBOARD || kind != UTF8_TEXT {
         return 0;
     }

@@ -610,46 +610,41 @@ impl DisplayView {
         cx.notify();
     }
 
-    /// Files dragged onto the display. Entered offers the paths, Submit copies them
-    /// into the guest's shared folder, and Exited or Ended clears the affordance.
-    fn on_file_drop(&mut self, event: &FileDropEvent, cx: &mut Context<Self>) {
-        match event {
-            FileDropEvent::Entered {
-                paths,
-                ..
-            } => {
-                self.drop_files = Some(paths.paths().to_vec());
-                cx.notify();
-            }
-            FileDropEvent::Pending {
-                ..
-            } => {}
-            FileDropEvent::Submit {
-                position,
-            } => {
-                if let Some(paths) = self.drop_files.take() {
-                    if self.bounds.get().contains(position) {
-                        self.run(
-                            |machine| {
-                                Job::Operation(
-                                    machine,
-                                    Operation::DropFiles {
-                                        tag: None,
-                                        paths,
-                                    },
-                                )
-                            },
-                            cx,
-                        );
-                    }
-                    cx.notify();
-                }
-            }
-            FileDropEvent::Exited | FileDropEvent::Ended => {
-                if self.drop_files.take().is_some() {
-                    cx.notify();
-                }
-            }
+    /// Files dragged over the display. GPUI delivers a file drag as an
+    /// `ExternalPaths` drag: moves highlight the drop target, a drop copies the
+    /// paths into the guest's shared folder, and leaving the window clears it.
+    fn on_file_drag(&mut self, paths: Option<Vec<PathBuf>>, cx: &mut Context<Self>) {
+        if self.drop_files != paths {
+            self.drop_files = paths;
+            cx.notify();
+        }
+    }
+
+    fn on_file_drop(&mut self, paths: &ExternalPaths, cx: &mut Context<Self>) {
+        self.drop_files = None;
+        let paths = paths.paths().to_vec();
+        if !paths.is_empty() {
+            self.run(
+                |machine| {
+                    Job::Operation(
+                        machine,
+                        Operation::DropFiles {
+                            tag: None,
+                            paths,
+                        },
+                    )
+                },
+                cx,
+            );
+        }
+        cx.notify();
+    }
+
+    fn on_file_drag_end(&mut self, event: &FileDropEvent, cx: &mut Context<Self>) {
+        if matches!(event, FileDropEvent::Exited | FileDropEvent::Ended)
+            && self.drop_files.take().is_some()
+        {
+            cx.notify();
         }
     }
 
