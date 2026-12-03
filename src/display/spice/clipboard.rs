@@ -16,6 +16,8 @@ pub(super) unsafe extern "C" fn on_clipboard_request(
     data: Object,
 ) -> c_int {
     let client = unsafe { &*data.cast::<Client>() };
+    let offered = client.clipboard_offer.borrow().as_ref().map(String::len);
+    crate::display::clip_log!("guest requests selection {selection} type {kind}, offer {offered:?}");
     if selection != CLIPBOARD || kind != UTF8_TEXT {
         return 0;
     }
@@ -44,6 +46,7 @@ pub(super) unsafe extern "C" fn on_clipboard_grab(
     data: Object,
 ) -> c_int {
     let client = unsafe { &*data.cast::<Client>() };
+    crate::display::clip_log!("guest grab selection {selection}, {ntypes} types");
     if selection != CLIPBOARD || !client.options.clipboard {
         return 0;
     }
@@ -56,6 +59,7 @@ pub(super) unsafe extern "C" fn on_clipboard_grab(
 
 pub(super) unsafe extern "C" fn on_clipboard_release(_: Object, selection: u32, data: Object) {
     let client = unsafe { &*data.cast::<Client>() };
+    crate::display::clip_log!("guest release selection {selection}");
     if selection == CLIPBOARD
         && client.options.clipboard
         && client.clipboard_offer.borrow().is_none()
@@ -72,6 +76,7 @@ pub(super) unsafe extern "C" fn on_clipboard_data(
     len: u32,
     data: Object,
 ) {
+    crate::display::clip_log!("guest data selection {selection} type {kind}, {len} bytes");
     if selection != CLIPBOARD {
         return;
     }

@@ -545,6 +545,12 @@ impl Client {
             }
             Input::SendClipboard(text) => {
                 let main = self.main.get();
+                crate::display::clip_log!(
+                    "host offer {} bytes, main channel {}, sharing {}",
+                    text.len(),
+                    !main.is_null(),
+                    self.frame().spice_clipboard
+                );
                 if !main.is_null()
                     && text.len() <= MAX_CLIPBOARD_BYTES
                     && self.frame().spice_clipboard
@@ -561,6 +567,7 @@ impl Client {
             }
             Input::ReadClipboard(result) => {
                 let main = self.main.get();
+                crate::display::clip_log!("reading guest clipboard");
                 let (available, revision) = {
                     let frame = self.frame();
                     (frame.spice_clipboard, frame.guest_clipboard)
@@ -1123,6 +1130,14 @@ unsafe extern "C" fn on_main_update(channel: Object, data: Object) {
         && unsafe {
             (client.api.spice_main_channel_agent_test_capability)(channel, CLIPBOARD_BY_DEMAND) != 0
         };
+    crate::display::clip_log!(
+        "agent update: wanted {}, agent {}, by-demand {}",
+        client.options.clipboard,
+        client.property(channel, c"agent-connected") != 0,
+        unsafe {
+            (client.api.spice_main_channel_agent_test_capability)(channel, CLIPBOARD_BY_DEMAND)
+        } != 0
+    );
     let mut frame = client.frame();
     if frame.absolute != Some(absolute) {
         client.last_pointer.set(None);
