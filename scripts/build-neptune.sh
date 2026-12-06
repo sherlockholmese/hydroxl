@@ -21,8 +21,8 @@ mkdir -p "$work" "$cache"
 exec 9>"$work/.build.lock"
 flock 9
 
-key=$({ sha256sum "$repo/scripts/neptune-sources.txt" "$repo/patches/neptune/qemu-11.1.3.patch" \
-            "$repo/patches/neptune/vkd3d-proton-idl.patch" "$repo/scripts/build-neptune.sh"
+key=$({ sha256sum "$repo/scripts/neptune-sources.txt" "$repo/scripts/build-neptune.sh" \
+            "$repo"/patches/neptune/*.patch
         printf '%s\n' "$prefix"
     } | sha256sum | cut -c1-16)
 build="$work/$key"
@@ -79,7 +79,8 @@ unpack() {
     tar -xf "$cache/$archive" --strip-components=1 -C "$destination"
 }
 if [[ ! -f "$sources/.prepared" ]]; then
-    unpack qemu-release.tar.xz qemu
+    qemu_archive=$(awk '$1 ~ /^qemu-.*\.tar\.xz$/ { print $1 }' "$repo/scripts/neptune-sources.txt")
+    unpack "$qemu_archive" qemu
     unpack virgl-nov-src.tar.gz virglrenderer
     unpack dxvk-src.tar.gz dxvk
     unpack vkd3d-src.tar.gz vkd3d
@@ -98,7 +99,8 @@ if [[ ! -f "$sources/.prepared" ]]; then
     unpack dxil-spirv-headers.tar.gz vkd3d/subprojects/dxil-spirv/third_party/spirv-headers
     unpack dxil-dxbc-src.tar.gz vkd3d/subprojects/dxil-spirv/subprojects/dxbc-spirv
     unpack dxbc-spirv-headers.tar.gz vkd3d/subprojects/dxil-spirv/subprojects/dxbc-spirv/submodules/spirv_headers
-    patch --directory "$sources/qemu" -p1 < "$repo/patches/neptune/qemu-11.1.3.patch"
+    patch --directory "$sources/qemu" -p1 < "$repo/patches/neptune/qemu.patch"
+    patch --directory "$sources/virglrenderer" -p1 < "$repo/patches/neptune/virglrenderer-scanout.patch"
     patch --directory "$sources/vkd3d" -p1 < "$repo/patches/neptune/vkd3d-proton-idl.patch"
     touch "$sources/.prepared"
 fi

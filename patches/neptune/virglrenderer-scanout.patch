@@ -1,0 +1,295 @@
+--- a/src/virgl_resource.h
++++ b/src/virgl_resource.h
+@@ -78,6 +78,16 @@
+  * something to be relied upon.  Contexts must not assume that every resource is
+  * typed when interop is expected.
+  */
++/* A single-plane layout supplied by the host texture exporter. */
++struct virgl_resource_scanout {
++   uint64_t modifier;
++   uint32_t fourcc;
++   uint32_t stride;
++   uint32_t offset;
++   uint32_t width;
++   uint32_t height;
++};
++
+ struct virgl_resource {
+    uint32_t res_id;
+ 
+@@ -118,6 +128,7 @@
+     * bytes need this instead.
+     */
+    uint32_t export_format;
++   struct virgl_resource_scanout scanout;
+ 
+    void *private_data;
+ };
+--- a/src/virgl_context.h
++++ b/src/virgl_context.h
+@@ -51,6 +51,7 @@
+    /* enum virgl_formats the exporting context actually created this
+     * blob's texture with, or 0 if unknown.  See virgl_resource. */
+    uint32_t export_format;
++   struct virgl_resource_scanout scanout;
+ 
+    struct virgl_resource_vulkan_info vulkan_info;
+ };
+--- a/src/neptune/npt_context.h
++++ b/src/neptune/npt_context.h
+@@ -34,6 +34,7 @@
+    /* enum virgl_formats the exporting context created the texture with,
+     * or 0 if unknown.  See virgl_resource::export_format. */
+    uint32_t virgl_format;
++   struct virgl_resource_scanout scanout;
+ };
+ 
+ /* Sync Map/Unmap bookkeeping.  Keyed by (resource_id, subresource):
+@@ -341,7 +342,8 @@
+                                   enum virgl_resource_fd_type fd_type,
+                                   int fd,
+                                   uint64_t size,
+-                                  uint32_t virgl_format);
++                                  uint32_t virgl_format,
++                                  const struct virgl_resource_scanout *scanout);
+ 
+ struct npt_cmd_com_release_wait;
+ 
+--- a/src/neptune/npt_context.c
++++ b/src/neptune/npt_context.c
+@@ -1819,6 +1819,7 @@
+          .u.fd = pb->fd,
+          .map_info = 0,
+          .export_format = pb->virgl_format,
++         .scanout = pb->scanout,
+       };
+       free(pb);
+ 
+@@ -1832,7 +1833,8 @@
+                                   enum virgl_resource_fd_type fd_type,
+                                   int fd,
+                                   uint64_t size,
+-                                  uint32_t virgl_format)
++                                  uint32_t virgl_format,
++                                  const struct virgl_resource_scanout *scanout)
+ {
+    struct npt_pending_blob *pb = calloc(1, sizeof(*pb));
+    if (!pb)
+@@ -1843,6 +1845,7 @@
+    pb->fd = fd;
+    pb->size = size;
+    pb->virgl_format = virgl_format;
++   pb->scanout = *scanout;
+ 
+    mtx_lock(&ctx->pending_blob_mutex);
+    _mesa_hash_table_insert(ctx->pending_blob_table, &pb->blob_id, pb);
+--- a/src/neptune/npt_shared.c
++++ b/src/neptune/npt_shared.c
+@@ -19,6 +19,9 @@
+ #include <string.h>
+ #include <time.h>
+ #include <unistd.h>
++#ifdef __linux__
++#include <drm_fourcc.h>
++#endif
+ 
+ #include <directx-native/dxn_shared.h>
+ 
+@@ -110,6 +113,35 @@
+       info.planes[i].pitch = desc->planes[i].pitch;
+    }
+ 
++   struct virgl_resource_scanout scanout = {0};
++#ifdef __linux__
++   /* Scanout transfers one plane. Preserve the actual modifier and layout
++    * while the host descriptor is still available. */
++   if (desc->plane_count == 1 && desc->drm_modifier != DRM_FORMAT_MOD_INVALID &&
++       desc->planes[0].pitch > 0 && desc->planes[0].pitch <= UINT32_MAX &&
++       desc->planes[0].offset <= UINT32_MAX) {
++      switch (desc->meta.dxgi_format) {
++      case 87: /* B8G8R8A8_UNORM */
++         scanout.fourcc = DRM_FORMAT_ARGB8888;
++         break;
++      case 88: /* B8G8R8X8_UNORM */
++         scanout.fourcc = DRM_FORMAT_XRGB8888;
++         break;
++      case 28: /* R8G8B8A8_UNORM */
++         scanout.fourcc = DRM_FORMAT_ABGR8888;
++         break;
++      case 24: /* R10G10B10A2_UNORM */
++         scanout.fourcc = DRM_FORMAT_ABGR2101010;
++         break;
++      }
++      scanout.modifier = desc->drm_modifier;
++      scanout.stride = desc->planes[0].pitch;
++      scanout.offset = desc->planes[0].offset;
++      scanout.width = desc->meta.width;
++      scanout.height = desc->meta.height;
++   }
++#endif
++
+    const int export_fd = desc->fd;
+ #ifdef __APPLE__
+    /* A darwin descriptor's size is the surface's, which starts
+@@ -154,7 +186,7 @@
+    if (!npt_context_register_pending_blob(ctx, blob_id,
+                                           NPT_SHARED_FD_TYPE, fd,
+                                           export_size,
+-                                          export_virgl_format)) {
++                                          export_virgl_format, &scanout)) {
+       close(fd);
+       return NPT_E_FAIL;
+    }
+--- a/src/neptune/npt_renderer.h
++++ b/src/neptune/npt_renderer.h
+@@ -71,7 +71,8 @@
+                              enum virgl_resource_fd_type *out_fd_type,
+                              int *out_res_fd,
+                              uint32_t *out_map_info,
+-                             uint32_t *out_export_format);
++                             uint32_t *out_export_format,
++                             struct virgl_resource_scanout *out_scanout);
+ 
+ bool
+ npt_renderer_import_resource(uint32_t ctx_id,
+--- a/src/neptune/npt_renderer.c
++++ b/src/neptune/npt_renderer.c
+@@ -305,7 +305,8 @@
+                              enum virgl_resource_fd_type *out_fd_type,
+                              int *out_res_fd,
+                              uint32_t *out_map_info,
+-                             uint32_t *out_export_format)
++                             uint32_t *out_export_format,
++                             struct virgl_resource_scanout *out_scanout)
+ {
+    struct npt_context *ctx = npt_renderer_lookup_context(ctx_id);
+    if (!ctx)
+@@ -319,6 +320,7 @@
+    *out_res_fd = blob.u.fd;
+    *out_map_info = blob.map_info;
+    *out_export_format = blob.export_format;
++   *out_scanout = blob.scanout;
+ 
+    return true;
+ }
+--- a/server/render_state.h
++++ b/server/render_state.h
+@@ -42,7 +42,8 @@
+                              int *out_res_fd,
+                              uint32_t *out_map_info,
+                              struct virgl_resource_vulkan_info *out_vulkan_info,
+-                             uint32_t *out_export_format);
++                             uint32_t *out_export_format,
++                             struct virgl_resource_scanout *out_scanout);
+ 
+ bool
+ render_state_import_resource(uint32_t ctx_id,
+--- a/server/render_state.c
++++ b/server/render_state.c
+@@ -364,7 +364,8 @@
+                              int *out_res_fd,
+                              uint32_t *out_map_info,
+                              struct virgl_resource_vulkan_info *out_vulkan_info,
+-                             uint32_t *out_export_format)
++                             uint32_t *out_export_format,
++                             struct virgl_resource_scanout *out_scanout)
+ {
+    struct render_context *ctx = render_state_lookup_context(ctx_id);
+    if (!ctx)
+@@ -382,7 +383,7 @@
+    case RENDER_BACKEND_NEPTUNE:
+       return npt_renderer_create_resource(ctx_id, res_id, blob_id, blob_size,
+                                           blob_flags, out_fd_type, out_res_fd,
+-                                          out_map_info, out_export_format);
++                                          out_map_info, out_export_format, out_scanout);
+ #endif
+    default:
+       return false;
+--- a/server/render_protocol.h
++++ b/server/render_protocol.h
+@@ -160,6 +160,7 @@
+     * to it as a bare fd, and the guest's own idea of the format is a
+     * depth/bpp guess with no channel order in it. */
+    uint32_t export_format;
++   struct virgl_resource_scanout scanout;
+    /* followed by 1 fd if not VIRGL_RESOURCE_FD_INVALID */
+ };
+ 
+--- a/server/render_context.c
++++ b/server/render_context.c
+@@ -203,7 +203,7 @@
+    bool ok = render_state_create_resource(ctx->ctx_id, req->res_id, req->blob_id,
+                                           req->blob_size, req->blob_flags, &reply.fd_type,
+                                           &res_fd, &reply.map_info, &reply.vulkan_info,
+-                                          &reply.export_format);
++                                          &reply.export_format, &reply.scanout);
+    if (!ok)
+       return render_socket_send_reply(&ctx->socket, &reply, sizeof(reply));
+ 
+--- a/src/proxy/proxy_context.c
++++ b/src/proxy/proxy_context.c
+@@ -525,6 +525,7 @@
+       blob->vulkan_info = reply.vulkan_info;
+ 
+    blob->export_format = reply.export_format;
++   blob->scanout = reply.scanout;
+ 
+    proxy_context_resource_add(ctx, res_id);
+ 
+--- a/src/virglrenderer.c
++++ b/src/virglrenderer.c
+@@ -515,8 +515,13 @@
+    info->handle = res_handle;
+    info->fd = res->fd;
+ 
+-   if (!res->pipe_resource)
++   if (!res->pipe_resource) {
++      if (res->scanout.fourcc) {
++         info->width = res->scanout.width;
++         info->height = res->scanout.height;
++      }
+       return 0;
++   }
+ 
+    vrend_renderer_resource_get_info(res->pipe_resource,
+                                     (struct vrend_renderer_resource_info *)info);
+@@ -1126,15 +1131,16 @@
+    } else if (!export_query->in_export_fds) {
+       /* Untyped resources are expected to be exported with
+        * virgl_renderer_resource_export_blob instead and have no type
+-       * information.  But when this is called to query (in_export_fds is
+-       * false) an untyped resource, we should return sane values.
++       * information unless the texture exporter provided an exact layout.
++       * Return the layout without duplicating the blob fd.
+        */
+       export_query->out_num_fds = 1;
+-      export_query->out_fourcc = 0;
++      export_query->out_fourcc = res->scanout.fourcc;
+       export_query->out_fds[0] = -1;
+-      export_query->out_strides[0] = 0;
+-      export_query->out_offsets[0] = 0;
+-      export_query->out_modifier = DRM_FORMAT_MOD_INVALID;
++      export_query->out_strides[0] = res->scanout.stride;
++      export_query->out_offsets[0] = res->scanout.offset;
++      export_query->out_modifier = res->scanout.fourcc
++         ? res->scanout.modifier : DRM_FORMAT_MOD_INVALID;
+       return 0;
+    } else {
+       return -EINVAL;
+@@ -1183,7 +1189,7 @@
+    TRACE_FUNC();
+    struct virgl_resource *res;
+    struct virgl_context *ctx;
+-   struct virgl_context_blob blob;
++   struct virgl_context_blob blob = {0};
+    bool has_host_storage;
+    bool has_guest_storage;
+    int ret;
+@@ -1258,6 +1264,7 @@
+                                           blob.export_format);
+       if (!res)
+          return -ENOMEM;
++      res->scanout = blob.scanout;
+    } else {
+       res = virgl_resource_create_from_pipe(args->res_handle,
+                                             blob.u.pipe_resource,

@@ -5,8 +5,7 @@ fn main() {
         "scripts/build-neptune.sh",
         "scripts/neptune-sources.txt",
         "scripts/triton",
-        "patches/neptune/qemu-11.1.3.patch",
-        "patches/neptune/vkd3d-proton-idl.patch",
+        "patches/neptune",
     ] {
         println!("cargo:rerun-if-changed={input}");
     }

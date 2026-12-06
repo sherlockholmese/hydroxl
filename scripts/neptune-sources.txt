@@ -1,5 +1,5 @@
 # Filename, SHA-256, and source URL
-qemu-release.tar.xz 5a8289c7940dc77d3873c81a6c29ba3afe1446fc9d36e77fa1658cdbecb84b22 https://download.qemu.org/qemu-11.1.3.tar.xz
+qemu-11.1.4.tar.xz 2ec793f6eb71425797906837e05f7539df2ba580810d5bcfcbb06f2dc9b07458 https://download.qemu.org/qemu-11.1.4.tar.xz
 virgl-nov-src.tar.gz 9019a8461f12c0e2c6d33d83e16cc47da759ea66175bb1e01232e84044b42231 https://codeload.github.com/utmapp/virglrenderer/tar.gz/dd0652b13e589c4c124ea79123a3adcd85173f4f
 dxvk-src.tar.gz add7e3f2a603e6e315db314365ca78397bb3682fe979ef733d32a926071634d5 https://codeload.github.com/osy/dxvk/tar.gz/389d26b360b0080f4ffe816779960745434aef6a
 vkd3d-src.tar.gz aecc9f0322f6e33f685efa8df45f6bbe2cf3d794f4ebe5ad130eb550e904f151 https://codeload.github.com/osy/vkd3d-proton/tar.gz/a8b7cd423d85ff2759a395fd12aae9f0bf123dcc
