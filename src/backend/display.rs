@@ -86,6 +86,7 @@ pub(crate) struct SpiceOptions {
     pub clipboard: bool,
     pub usb: bool,
     pub gl: bool,
+    pub windows_guest: bool,
 }
 
 pub(crate) fn display_target(
@@ -141,6 +142,7 @@ pub(crate) fn display_target(
                 clipboard,
                 usb,
                 gl,
+                windows_guest: windows_guest(domain),
             }));
         }
     }
@@ -157,6 +159,47 @@ pub(crate) fn display_target(
         }
     }
     bail!("The guest has no SPICE, VNC, or peer D-Bus display.")
+}
+
+fn windows_guest(domain: roxmltree::Node<'_, '_>) -> bool {
+    let os = domain
+        .descendants()
+        .find(|node| node.has_tag_name(("http://libosinfo.org/xmlns/libvirt/domain/1.0", "os")))
+        .and_then(|node| node.attribute("id"));
+    if let Some(os) = os.filter(|os| !os.is_empty()) {
+        return os.to_ascii_lowercase().contains("microsoft.com/win/");
+    }
+    domain
+        .children()
+        .find(|node| node.has_tag_name("name"))
+        .and_then(|node| node.text())
+        .is_some_and(|name| {
+            let name = name.to_ascii_lowercase();
+            name.contains("windows")
+                || name
+                    .strip_prefix("win")
+                    .is_some_and(|suffix| suffix.starts_with(|c: char| c.is_ascii_digit()))
+        })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn windows_cursor_path_prefers_os_metadata() {
+        let detected = |name: &str, os: &str| {
+            let xml = format!(
+                "<domain><name>{name}</name><metadata><info:libosinfo xmlns:info='http://libosinfo.org/xmlns/libvirt/domain/1.0'><info:os id='{os}'/></info:libosinfo></metadata></domain>"
+            );
+            windows_guest(roxmltree::Document::parse(&xml).unwrap().root_element())
+        };
+        assert!(detected("Work VM", "http://microsoft.com/win/11"));
+        assert!(detected("Windows 11 Demo", ""));
+        assert!(!detected("Windows Migration", "http://ubuntu.com/ubuntu/24.04"));
+        assert!(!detected("Debian", ""));
+        assert!(!detected("Winter", ""));
+    }
 }
 
 pub(crate) fn is_peer_dbus(node: roxmltree::Node<'_, '_>) -> bool {

@@ -1,7 +1,7 @@
 //! EGL readback for SPICE's local GL scanouts. All EGL resources stay on the SPICE worker.
 use super::{
     damage::Damage,
-    frame::{Framebuffer, MAX_DESKTOP_SIZE},
+    frame::{Framebuffer, MAX_DESKTOP_SIZE, SpiceCursor},
 };
 use anyhow::{Context, Result, ensure};
 use gpui_kit::{Bounds, DevicePixels, DmaBufFrame, point, size};
@@ -521,18 +521,26 @@ pub(super) fn offer_scanout(
     Some(DrawOutcome(state))
 }
 
-/// Resolves once a GPU draw is waiting for the UI. Like UTM, the UI copies a frame as
-/// soon as it arrives and presents at its own pace, so the guest is never held until
-/// the next vsync before it may render again.
-pub(crate) struct DrawOffered<'a>(pub &'a Mutex<Framebuffer>);
+/// Wakes the viewer for a GPU draw, or for a Windows SPICE readback or cursor update.
+pub(crate) struct DrawOffered<'a>(pub &'a Mutex<Framebuffer>, pub Option<u64>);
+
+pub(crate) struct DisplayUpdate {
+    pub cursor: Option<SpiceCursor>,
+    pub readback: bool,
+}
 
 impl Future for DrawOffered<'_> {
-    type Output = ();
+    type Output = DisplayUpdate;
 
-    fn poll(self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<()> {
+    fn poll(self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<DisplayUpdate> {
         let mut frame = self.0.lock().unwrap_or_else(|error| error.into_inner());
-        if frame.gpu_draw.is_some() {
-            Poll::Ready(())
+        let cursor = frame.spice_cursor.as_ref().filter(|cursor| Some(cursor.revision) != self.1);
+        if frame.gpu_draw.is_some() || frame.readback_ready || cursor.is_some() {
+            let cursor = cursor.cloned();
+            Poll::Ready(DisplayUpdate {
+                cursor,
+                readback: std::mem::take(&mut frame.readback_ready),
+            })
         } else {
             frame.draw_waker = Some(cx.waker().clone());
             Poll::Pending
@@ -573,6 +581,29 @@ pub(super) fn writes_finished(fd: i32) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn wakes_for_cursor_and_readback_without_a_new_frame() {
+        let frame = Mutex::new(Framebuffer {
+            spice_cursor: Some(SpiceCursor::default()),
+            ..Default::default()
+        });
+        let mut cx = TaskContext::from_waker(Waker::noop());
+        assert!(Pin::new(&mut DrawOffered(&frame, Some(0))).poll(&mut cx).is_pending());
+        {
+            let mut frame = frame.lock().unwrap();
+            let cursor = frame.spice_cursor.as_mut().unwrap();
+            cursor.revision = 1;
+            cursor.position = Some((32, 45));
+            frame.readback_ready = true;
+        }
+        let Poll::Ready(update) = Pin::new(&mut DrawOffered(&frame, Some(0))).poll(&mut cx) else {
+            panic!("cursor and readback should be ready independently of frame generation");
+        };
+        assert_eq!(update.cursor.unwrap().position, Some((32, 45)));
+        assert!(update.readback);
+        assert!(Pin::new(&mut DrawOffered(&frame, Some(1))).poll(&mut cx).is_pending());
+    }
 
     #[test]
     fn encodes_modifier_and_rejects_unusable_scanouts() {

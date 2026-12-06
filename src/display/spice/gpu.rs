@@ -15,6 +15,9 @@ pub(super) struct ScanoutLayout {
     format: u32,
     modifier: u64,
     planes: u32,
+    stride: u32,
+    offset: u32,
+    top_down: bool,
 }
 
 impl From<scanout::Scanout> for ScanoutLayout {
@@ -25,6 +28,9 @@ impl From<scanout::Scanout> for ScanoutLayout {
             format: scanout.format,
             modifier: scanout.modifier,
             planes: scanout.planes,
+            stride: scanout.strides[0],
+            offset: scanout.offsets[0],
+            top_down: scanout.rows_are_top_down(),
         }
     }
 }
@@ -115,7 +121,7 @@ pub(super) unsafe extern "C" fn on_gl_draw(
         unsafe { (client.api.spice_display_channel_gl_draw_done)(channel) };
         return;
     }
-    if client.gpu.get() {
+    if client.gpu.get() || client.options.windows_guest {
         // Like UTM: return to GLib at once so input, cursor and audio keep flowing.
         // The worker loop acknowledges once the producer's fence signals and the
         // UI's GPU copy completes.
@@ -126,6 +132,7 @@ pub(super) unsafe extern "C" fn on_gl_draw(
                 rect,
                 stage: Stage::Fence,
                 since: Instant::now(),
+                first,
             });
         }
         unsafe {
@@ -139,7 +146,10 @@ pub(super) unsafe extern "C" fn on_gl_draw(
             );
         }
         client.wake_after(DRAW_TIMEOUT);
-        client.advance_gpu_draw();
+        // Drain input and cursor messages before a Windows readback can block in EGL.
+        if !client.options.windows_guest {
+            client.advance_gpu_draw();
+        }
         return;
     }
     client.read_back(channel, scanout, rect, false, first);
@@ -154,6 +164,7 @@ pub(super) struct PendingDraw {
     rect: [u32; 4],
     stage: Stage,
     since: Instant,
+    first: bool,
 }
 
 impl PendingDraw {
@@ -195,15 +206,19 @@ impl Client {
             Some(slot) => slot,
             None => return,
         };
+        let rejected_layout = slot.rejected_gpu_layout;
         let Some(pending) = slot.pending.as_mut() else {
             return;
         };
         let expired = pending.since.elapsed() >= DRAW_TIMEOUT;
+        let layout = pending.scanout.into();
+        let direct = self.gpu.get() && rejected_layout != Some(layout);
         let outcome = match &pending.stage {
+            Stage::Fence if !expired && !scanout::writes_finished(pending.scanout.fds[0]) => {
+                return;
+            }
+            Stage::Fence if !direct => None,
             Stage::Fence => {
-                if !scanout::writes_finished(pending.scanout.fds[0]) && !expired {
-                    return;
-                }
                 let api = self.api;
                 let wake: Box<dyn Fn() + Send> = Box::new(move || unsafe {
                     (api.g_idle_add_full)(0, wake_worker, null_mut(), None);
@@ -240,6 +255,9 @@ impl Client {
         let Some(pending) = slot.pending.take() else {
             return;
         };
+        if outcome == Some(false) && self.options.windows_guest {
+            slot.rejected_gpu_layout = Some(layout);
+        }
         drop(slot);
         match outcome {
             Some(true) => {
@@ -254,10 +272,20 @@ impl Client {
                 if std::env::var_os("HYDROXL_DEBUG_DISPLAY").is_some() {
                     eprintln!("SPICE GL: direct import declined; using EGL readback.");
                 }
-                self.gpu.set(false);
-                self.read_back(pending.channel, pending.scanout, pending.rect, false, false);
+                if !self.options.windows_guest {
+                    self.gpu.set(false);
+                }
+                self.read_back(
+                    pending.channel,
+                    pending.scanout,
+                    pending.rect,
+                    false,
+                    pending.first,
+                );
             }
-            None => self.read_back(pending.channel, pending.scanout, pending.rect, false, false),
+            None => {
+                self.read_back(pending.channel, pending.scanout, pending.rect, false, pending.first)
+            }
         }
     }
 
@@ -367,6 +395,16 @@ impl Client {
         frame.generation += 1;
         // The viewer asks here; sampling on the worker keeps the UI thread light.
         frame.publish_preview();
+        if self.options.windows_guest {
+            // Triton composites its software cursor into the scanout. Give the
+            // viewer that frame immediately, including when Vulkan import failed.
+            frame.readback_ready = true;
+            let waker = frame.draw_waker.take();
+            drop(frame);
+            if let Some(waker) = waker {
+                waker.wake();
+            }
+        }
         Ok(())
     }
 }

@@ -103,10 +103,9 @@ impl DisplayView {
         }
         self.update_overview_preview(&session, window, cx);
         self.sync_clipboard(&session, false, window, cx);
-        let mut frame = session.frame().lock().unwrap_or_else(|e| e.into_inner());
-        let relative = frame.absolute == Some(false);
         if self.captured {
-            drop(frame);
+            let relative =
+                session.frame().lock().unwrap_or_else(|e| e.into_inner()).absolute == Some(false);
             if !window.is_window_active() {
                 self.release(window);
                 cx.notify();
@@ -115,8 +114,10 @@ impl DisplayView {
                 match self.input.poll(window) {
                     Some((dx, dy)) if dx != 0 || dy != 0 => {
                         session.relative_pointer(dx, dy, self.buttons);
-                        self.move_relative_cursor(dx, dy);
-                        cx.notify();
+                        if self.spice_cursor.is_none() {
+                            self.move_relative_cursor(dx, dy);
+                            cx.notify();
+                        }
                     }
                     None => {
                         self.release(window);
@@ -125,14 +126,23 @@ impl DisplayView {
                     _ => {}
                 }
             }
-            frame = session.frame().lock().unwrap_or_else(|e| e.into_inner());
         }
+        self.upload_frame(&session, window, cx)
+    }
+
+    pub(super) fn upload_frame(
+        &mut self,
+        session: &Session,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let mut frame = session.frame().lock().unwrap_or_else(|e| e.into_inner());
         if frame.generation == self.generation {
             return true;
         }
         // SPICE already coalesces canvas damage into requested snapshots on its
         // owner thread. Keep the existing settling for the other transports only.
-        if !matches!(session.as_ref(), Session::Spice(_))
+        if !matches!(session, Session::Spice(_))
             && !frame.pixels.is_empty()
             && frame.closed.is_none()
             && self.image.is_some()
@@ -236,19 +246,12 @@ impl DisplayView {
             }
             Ok(())
         })();
-        let cursor = (frame.cursor_generation != self.cursor_generation)
+        let cursor = (frame.spice_cursor.is_none()
+            && frame.cursor_generation != self.cursor_generation)
             .then(|| (frame.cursor_generation, frame.cursor.clone()));
         drop(frame);
         if let Some((generation, shape)) = cursor {
-            self.cursor_generation = generation;
-            let image = shape.as_ref().and_then(|c| {
-                image::RgbaImage::from_raw(c.width, c.height, c.pixels.clone())
-                    .map(|b| Arc::new(RenderImage::new(vec![image::Frame::new(b)])))
-            });
-            if let Some((old, _)) = self.cursor.take() {
-                cx.drop_image(old, Some(window));
-            }
-            self.cursor = image.zip(shape);
+            self.update_cursor_shape(generation, shape, window, cx);
             cx.notify();
         }
         if gpu_only {

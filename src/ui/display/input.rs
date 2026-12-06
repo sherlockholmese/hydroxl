@@ -1,4 +1,5 @@
 use super::DisplayView;
+use crate::display::frame::{Cursor, SpiceCursor};
 use crate::display::vnc;
 use gpui_kit::{prelude::*, *};
 use std::sync::Arc;
@@ -47,8 +48,11 @@ impl DisplayView {
         if self.system_cursor_unsupported {
             return;
         }
-        let wanted = if self.captured && !self.input.locked() {
-            self.cursor.as_ref().map(|(_, shape)| shape.clone()).zip(self.viewport())
+        let wanted = if self.captured
+            && !self.input.locked()
+            && self.spice_cursor.as_ref().is_none_or(|cursor| !cursor.relative && !cursor.hidden)
+        {
+            self.cursor.as_ref().zip(self.viewport())
         } else {
             None
         };
@@ -57,23 +61,13 @@ impl DisplayView {
         if key == self.system_cursor {
             return;
         }
-        let image = wanted.map(|(shape, viewport)| {
-            let bgra = match &self.system_cursor_pixels {
-                Some((cached, pixels)) if *cached == generation => pixels.clone(),
-                _ => {
-                    let pixels: Arc<[u8]> = shape.pixels.clone().into();
-                    self.system_cursor_pixels = Some((generation, pixels.clone()));
-                    pixels
-                }
-            };
-            gpui_kit::CursorImage {
-                width: shape.width,
-                height: shape.height,
-                hot_x: shape.hot_x,
-                hot_y: shape.hot_y,
-                bgra,
-                scale: viewport.scale_x,
-            }
+        let image = wanted.map(|(shape, viewport)| gpui_kit::CursorImage {
+            width: shape.width,
+            height: shape.height,
+            hot_x: shape.hot_x,
+            hot_y: shape.hot_y,
+            bgra: shape.pixels.clone(),
+            scale: viewport.scale_x,
         });
         let showing = image.is_some();
         match window.set_cursor_image(image) {
@@ -88,21 +82,73 @@ impl DisplayView {
         }
     }
 
-    /// The guest cursor at the host pointer, scaled like the framebuffer. Drawn locally,
-    /// so it never trails the pointer.
-    pub(super) fn cursor_overlay(&self) -> Option<AnyElement> {
+    pub(super) fn update_cursor_shape(
+        &mut self,
+        generation: u64,
+        shape: Option<Cursor>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.cursor_generation = generation;
+        self.cursor = shape;
+        if let Some(old) = self.cursor_image.take() {
+            cx.drop_image(old, Some(window));
+        }
+    }
+
+    pub(super) fn update_spice_cursor(
+        &mut self,
+        mut cursor: SpiceCursor,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let shape = cursor.shape.take();
+        let had_shape = self.cursor.is_some();
+        if cursor.shape_generation != self.cursor_generation {
+            self.update_cursor_shape(cursor.shape_generation, shape, window, cx);
+        }
+        self.spice_cursor = Some(cursor);
+        let had_native_cursor = self.system_cursor.is_some();
+        self.sync_system_cursor(window);
+        let native_cursor = self.system_cursor.is_some();
+        if self.captured
+            && (had_shape || self.cursor.is_some())
+            && (!native_cursor || !had_native_cursor)
+        {
+            cx.notify();
+        }
+    }
+
+    /// The guest cursor scaled to the viewport, using the guest position in SPICE relative mode.
+    pub(super) fn cursor_overlay(&mut self) -> Option<AnyElement> {
         if !self.captured || self.system_cursor.is_some() {
             return None;
         }
-        let (image, shape) = self.cursor.clone()?;
-        let pointer = self.pointer?;
+        let shape = self.cursor.as_ref()?;
         let viewport = self.viewport()?;
+        let pointer = match &self.spice_cursor {
+            Some(cursor) if cursor.hidden => return None,
+            Some(cursor) if cursor.relative => {
+                let (x, y) = cursor.position?;
+                point(
+                    px(viewport.x + x as f32 * viewport.scale_x),
+                    px(viewport.y + y as f32 * viewport.scale_y),
+                )
+            }
+            _ => self.pointer?,
+        };
+        let image = self.cursor_image.get_or_insert_with(|| {
+            let bitmap =
+                image::RgbaImage::from_raw(shape.width, shape.height, shape.pixels.to_vec())
+                    .expect("cursor dimensions match the validated bitmap");
+            Arc::new(RenderImage::new(vec![image::Frame::new(bitmap)]))
+        });
         let b = self.bounds.get();
         let (sx, sy) = (viewport.scale_x, viewport.scale_y);
         let left = f32::from(pointer.x) - f32::from(b.origin.x) - shape.hot_x as f32 * sx;
         let top = f32::from(pointer.y) - f32::from(b.origin.y) - shape.hot_y as f32 * sy;
         Some(
-            img(image)
+            img(image.clone())
                 .absolute()
                 .left(px(left))
                 .top(px(top))
@@ -155,6 +201,9 @@ impl DisplayView {
         let relative =
             session.frame().lock().unwrap_or_else(|e| e.into_inner()).absolute == Some(false);
         self.input.begin(window, relative);
+        if self.spice_cursor.is_some() {
+            self.sync_system_cursor(window);
+        }
         for (held, key) in [
             (modifiers.shift, vnc::MODIFIERS[0]),
             (modifiers.control, vnc::MODIFIERS[1]),

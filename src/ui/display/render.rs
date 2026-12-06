@@ -169,7 +169,14 @@ impl Render for DisplayView {
                     this.send_pointer(e.position);
                 }
                 // Only the in-window overlay needs a redraw to follow the pointer.
-                if this.captured && this.cursor.is_some() && this.system_cursor.is_none() {
+                if this.captured
+                    && this.cursor.is_some()
+                    && this.system_cursor.is_none()
+                    && this
+                        .spice_cursor
+                        .as_ref()
+                        .is_none_or(|cursor| !cursor.hidden && !cursor.relative)
+                {
                     cx.notify();
                 }
             }))

@@ -439,7 +439,7 @@ impl Listener {
         }
         let mut frame = self.frame.lock().unwrap_or_else(|error| error.into_inner());
         frame.cursor = Some(Cursor {
-            pixels: data,
+            pixels: data.into(),
             width: width as u32,
             height: height as u32,
             hot_x: hot_x.clamp(0, width - 1) as u32,

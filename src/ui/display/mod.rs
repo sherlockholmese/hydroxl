@@ -13,7 +13,10 @@ use crate::display::frame_stats::{FrameRates, FrameStats};
 use crate::display::geometry::Scaling;
 use crate::display::scanout;
 use crate::display::session::Session;
-use crate::display::{frame::Cursor, vnc::Endpoint};
+use crate::display::{
+    frame::{Cursor, SpiceCursor},
+    vnc::Endpoint,
+};
 use crate::operations::Operation;
 use gpui_kit::{prelude::*, *};
 use std::{
@@ -103,12 +106,11 @@ pub(crate) struct DisplayView {
     clipboard_from_host: bool,
     /// Last host pointer position, where the guest cursor is drawn.
     pointer: Option<Point<Pixels>>,
-    cursor: Option<(Arc<RenderImage>, Cursor)>,
-    /// The guest cursor as the system cursor: which shape and scale the platform shows,
-    /// and that shape's pixels. The compositor moves it with the pointer, so it never
-    /// trails the way an in-window overlay does.
+    cursor: Option<Cursor>,
+    cursor_image: Option<Arc<RenderImage>>,
+    spice_cursor: Option<SpiceCursor>,
+    /// The shape and scale the host compositor moves with the pointer.
     system_cursor: Option<(u64, u32)>,
-    system_cursor_pixels: Option<(u64, Arc<[u8]>)>,
     system_cursor_unsupported: bool,
     cursor_generation: u64,
     /// At most one SPICE upload callback is pending on the platform frame clock.
@@ -262,8 +264,9 @@ impl DisplayView {
             last_clipboard_poll: None,
             pointer: None,
             cursor: None,
+            cursor_image: None,
+            spice_cursor: None,
             system_cursor: None,
-            system_cursor_pixels: None,
             system_cursor_unsupported: false,
             cursor_generation: 0,
             frame_scheduled: false,
@@ -489,12 +492,14 @@ impl DisplayView {
         self.clipboard_from_host = false;
         self.generation = u64::MAX;
         self.cursor_generation = 0;
+        self.spice_cursor = None;
+        self.cursor = None;
         // USB redirection belongs to the session; a new one starts unredirected.
         self.usb_attached.clear();
         // A drag from before the reconnect never carries into the new session, and
         // the new session starts on its first monitor.
         self.drop_files = None;
-        if let Some((cursor, _)) = self.cursor.take() {
+        if let Some(cursor) = self.cursor_image.take() {
             cx.drop_image(cursor, Some(window));
         }
         // A reconnect keeps showing the last frame rather than a spinner.
@@ -523,18 +528,28 @@ impl DisplayView {
         if frame_clock {
             self.schedule_spice_upload(window, cx);
         }
-        // GPU draws are copied the moment they arrive; the frame loop only presents.
+        // GPU draws, Windows scanout readbacks, and cursor updates arrive independently.
         {
             let session = session.clone();
             self.gpu_task = Some(cx.spawn_in(window, async move |this, cx| {
+                let mut cursor_revision = None;
                 loop {
-                    scanout::DrawOffered(session.frame()).await;
+                    let update = scanout::DrawOffered(session.frame(), cursor_revision).await;
+                    if let Some(cursor) = &update.cursor {
+                        cursor_revision = Some(cursor.revision);
+                    }
                     let current = this.update_in(cx, |this, window, cx| {
                         let current = this
                             .session
                             .as_ref()
                             .is_some_and(|current| Arc::ptr_eq(current, &session));
                         if current {
+                            if let Some(cursor) = update.cursor {
+                                this.update_spice_cursor(cursor, window, cx);
+                            }
+                            if update.readback && !this.upload_frame(&session, window, cx) {
+                                return false;
+                            }
                             this.copy_gpu_draw(&session, window, cx);
                         }
                         current

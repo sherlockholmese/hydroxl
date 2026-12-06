@@ -11,7 +11,7 @@ use clipboard::{
 use gpu::{PendingDraw, ReadbackProfile, ScanoutLayout, on_gl_draw, on_scanout_change};
 use software::{SoftwareDisplay, on_create, on_damage, on_display_mark, on_primary_destroy};
 
-use super::frame::{Cursor, Framebuffer};
+use super::frame::{Cursor, Framebuffer, SpiceCursor};
 use super::graphics_fd::GraphicsFd;
 use super::{keys, scanout};
 use crate::backend::{Connection, SpiceOptions};
@@ -143,7 +143,10 @@ impl Session {
             };
         drop(shared);
         let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
-        let frame = Frame::default();
+        let frame = Arc::new(Mutex::new(Framebuffer {
+            spice_cursor: options.windows_guest.then(SpiceCursor::default),
+            ..Default::default()
+        }));
         let (result, ready) = mpsc::sync_channel(1);
         worker
             .send(Message::Open {
@@ -315,6 +318,8 @@ struct Monitor {
     scanout: Option<(scanout::Scanout, scanout::Imported)>,
     /// A GL draw QEMU is waiting on. SPICE sends no other draw until it is acknowledged.
     pending: Option<PendingDraw>,
+    /// A Windows scanout can change layout when Triton loads or the guest changes modes.
+    rejected_gpu_layout: Option<ScanoutLayout>,
     /// Last scanout layout described in the debug log.
     logged_scanout: Option<ScanoutLayout>,
     logged_scanout_visible: Option<bool>,
@@ -450,6 +455,9 @@ impl Client {
             return;
         }
         let previous = self.monitor.replace(id);
+        if self.options.windows_guest {
+            update_cursor(self, |cursor| cursor.position = None);
+        }
         if let Some(mut monitor) = self.monitor_mut(previous) {
             if let Some(pending) = monitor.pending.take() {
                 unsafe {
@@ -941,6 +949,7 @@ unsafe extern "C" fn on_channel(_: Object, channel: Object, data: Object) {
                             software: SoftwareDisplay::default(),
                             scanout: None,
                             pending: None,
+                            rejected_gpu_layout: None,
                             logged_scanout: None,
                             logged_scanout_visible: None,
                         });
@@ -961,7 +970,10 @@ unsafe extern "C" fn on_channel(_: Object, channel: Object, data: Object) {
             CURSOR => {
                 client.signal(channel, c"cursor-set", on_cursor as *const c_void);
                 client.signal(channel, c"cursor-hide", on_cursor_hide as *const c_void);
-                client.signal(channel, c"cursor-reset", on_cursor_hide as *const c_void);
+                client.signal(channel, c"cursor-reset", on_cursor_reset as *const c_void);
+                if client.options.windows_guest {
+                    client.signal(channel, c"cursor-move", on_cursor_move as *const c_void);
+                }
                 (client.api.spice_channel_connect)(channel);
             }
             USBREDIR => {
@@ -1139,7 +1151,8 @@ unsafe extern "C" fn on_main_update(channel: Object, data: Object) {
         } != 0
     );
     let mut frame = client.frame();
-    if frame.absolute != Some(absolute) {
+    let mode_changed = frame.absolute != Some(absolute);
+    if mode_changed {
         client.last_pointer.set(None);
     }
     frame.absolute = Some(absolute);
@@ -1154,6 +1167,13 @@ unsafe extern "C" fn on_main_update(channel: Object, data: Object) {
     }
     frame.spice_clipboard = clipboard;
     frame.generation += 1;
+    drop(frame);
+    if mode_changed && client.options.windows_guest {
+        update_cursor(client, |cursor| {
+            cursor.relative = !absolute;
+            cursor.position = None;
+        });
+    }
 }
 
 unsafe extern "C" fn on_cursor(
@@ -1173,24 +1193,79 @@ unsafe extern "C" fn on_cursor(
     for pixel in rgba.as_chunks_mut::<4>().0 {
         pixel.swap(0, 2);
     }
-    let mut frame = client.frame();
-    frame.cursor = Some(Cursor {
+    let shape = Cursor {
         width: w as u32,
         height: h as u32,
         hot_x: hot_x.clamp(0, w - 1) as u32,
         hot_y: hot_y.clamp(0, h - 1) as u32,
-        pixels: rgba,
-    });
-    frame.cursor_generation += 1;
-    frame.generation += 1;
+        pixels: rgba.into(),
+    };
+    if client.options.windows_guest {
+        update_cursor(client, |cursor| {
+            cursor.shape = Some(shape);
+            cursor.shape_generation = cursor.shape_generation.wrapping_add(1);
+            cursor.hidden = false;
+        });
+    } else {
+        publish_legacy_cursor(client, Some(shape));
+    }
 }
 
 unsafe extern "C" fn on_cursor_hide(_: Object, data: Object) {
     let client = unsafe { &*data.cast::<Client>() };
+    if client.options.windows_guest {
+        update_cursor(client, |cursor| cursor.hidden = true);
+    } else {
+        publish_legacy_cursor(client, None);
+    }
+}
+
+unsafe extern "C" fn on_cursor_reset(_: Object, data: Object) {
+    let client = unsafe { &*data.cast::<Client>() };
+    if client.options.windows_guest {
+        update_cursor(client, |cursor| {
+            cursor.shape = None;
+            cursor.shape_generation = cursor.shape_generation.wrapping_add(1);
+            cursor.position = None;
+        });
+    } else {
+        publish_legacy_cursor(client, None);
+    }
+}
+
+unsafe extern "C" fn on_cursor_move(channel: Object, x: i32, y: i32, data: Object) {
+    let client = unsafe { &*data.cast::<Client>() };
+    if client.property(channel, c"channel-id") != client.monitor.get() as i32 {
+        return;
+    }
+    update_cursor(client, |cursor| {
+        cursor.hidden = false;
+        if cursor.relative {
+            cursor.position = Some((x, y));
+        }
+    });
+}
+
+fn publish_legacy_cursor(client: &Client, shape: Option<Cursor>) {
     let mut frame = client.frame();
-    frame.cursor = None;
+    frame.cursor = shape;
     frame.cursor_generation += 1;
     frame.generation += 1;
+}
+
+fn update_cursor(client: &Client, update: impl FnOnce(&mut SpiceCursor)) {
+    let waker = {
+        let mut frame = client.frame();
+        let Some(cursor) = &mut frame.spice_cursor else {
+            return;
+        };
+        update(cursor);
+        cursor.revision = cursor.revision.wrapping_add(1);
+        frame.draw_waker.take()
+    };
+    if let Some(waker) = waker {
+        waker.wake();
+    }
 }
 
 #[cfg(test)]
@@ -1271,6 +1346,7 @@ mod tests {
                 clipboard: false,
                 usb: false,
                 gl: false,
+                windows_guest: false,
             },
             false,
             frame.clone(),

@@ -1,6 +1,6 @@
 # Bundled Neptune QEMU and Triton
 
-Hydroxl builds QEMU 11.1.3 with the Neptune device support ported from UTM. The
+Hydroxl builds QEMU 11.1.4 with the Neptune device support ported from UTM. The
 bundle includes virglrenderer, DXVK for Direct3D 11, vkd3d-proton for Direct3D 12,
 and the signed Triton v0.6 Windows drivers. Neptune carries Direct3D commands,
 and Venus carries Vulkan commands. Triton is the Windows driver. Hydroxl
@@ -73,6 +73,11 @@ viewer, power off the VM, choose **D-Bus** under **Hardware → Display and soun
 DMA-BUF. Two-way text clipboard sharing requires the SPICE guest agent in
 Windows and a QEMU build with `qemu-vdagent`. The viewer's USB menu attaches
 and detaches host devices in the running VM through libvirt.
+
+Triton v0.6 composites the Windows pointer into the desktop. Hydroxl presents
+Windows SPICE scanouts as they arrive and can use Vulkan for compatible buffers
+whose layout Neptune reports explicitly. The EGL readback path remains available
+for other buffers or hosts without Vulkan DMA-BUF import.
 
 The Linux host needs
 a Vulkan GPU, an EGL render node accessible to QEMU, and access to

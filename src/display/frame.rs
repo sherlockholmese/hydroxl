@@ -1,5 +1,6 @@
 //! Shared frame data published by display transports and consumed by the viewer.
 use super::{damage::Damage, vnc::ResizeScreen};
+use std::sync::Arc;
 
 pub(super) const MAX_DESKTOP_SIZE: usize = 8192;
 
@@ -41,7 +42,9 @@ pub struct Framebuffer {
     /// The agent reset its clipboard state and needs the current host offer again.
     pub clipboard_reset: u64,
     pub(crate) gpu_draw: Option<super::scanout::GpuDraw>,
-    /// Wakes the UI the moment a GPU draw is offered, instead of at its next vsync.
+    pub(crate) readback_ready: bool,
+    pub(crate) spice_cursor: Option<SpiceCursor>,
+    /// Wakes the UI when a draw or an independent cursor update is ready.
     pub(crate) draw_waker: Option<std::task::Waker>,
     pub(crate) preview_requested: bool,
     pub(crate) thumbnail: Option<image::RgbaImage>,
@@ -77,14 +80,25 @@ impl Framebuffer {
     }
 }
 
-/// A cursor bitmap in BGRA with alpha from the RFB mask, and its hotspot.
+/// The cursor channel can hide a shape temporarily and make it visible again on move.
+#[derive(Clone, Default)]
+pub(crate) struct SpiceCursor {
+    pub revision: u64,
+    pub shape_generation: u64,
+    pub shape: Option<Cursor>,
+    pub hidden: bool,
+    pub relative: bool,
+    pub position: Option<(i32, i32)>,
+}
+
+/// A straight-alpha BGRA cursor bitmap and its hotspot.
 #[derive(Clone)]
 pub struct Cursor {
     pub width: u32,
     pub height: u32,
     pub hot_x: u32,
     pub hot_y: u32,
-    pub pixels: Vec<u8>,
+    pub pixels: Arc<[u8]>,
 }
 
 #[cfg(test)]

@@ -229,6 +229,9 @@ pub(super) unsafe fn copy(
         [b'X' | b'A', b'B', b'2', b'4'] => {
             (wgpu::TextureFormat::Rgba8Unorm, vk::Format::R8G8B8A8_UNORM)
         }
+        [b'A', b'B', b'3', b'0'] => {
+            (wgpu::TextureFormat::Rgb10a2Unorm, vk::Format::A2B10G10R10_UNORM_PACK32)
+        }
         _ => anyhow::bail!("Unsupported DMA-BUF pixel format"),
     };
     // The producer registers GPU writes on the DMA-BUF. POLLIN waits for writers

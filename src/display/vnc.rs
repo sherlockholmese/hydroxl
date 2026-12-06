@@ -430,7 +430,7 @@ impl Session {
                     height: h as u32,
                     hot_x: x.min(w - 1) as u32,
                     hot_y: y.min(h - 1) as u32,
-                    pixels,
+                    pixels: pixels.into(),
                 });
                 f.cursor_generation += 1;
             }
@@ -737,7 +737,7 @@ mod tests {
         let mut f = session.frame.lock().unwrap();
         assert_eq!(f.absolute, Some(true));
         assert_eq!(f.cursor_generation, 1);
-        assert_eq!(f.cursor.as_ref().unwrap().pixels, [3, 2, 1, 255]);
+        assert_eq!(&*f.cursor.as_ref().unwrap().pixels, &[3, 2, 1, 255]);
         assert!(f.take_damage().is_empty());
     }
     #[test]
