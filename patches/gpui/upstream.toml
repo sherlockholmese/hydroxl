@@ -1,18 +1,18 @@
-# Published artifacts, not a moving git branch. Checksums are from the original Cargo.lock.
+# Published artifacts, not a moving git branch. Checksums are from crates.io.
 [[crate]]
 name = "gpui-pre"
-version = "0.3.11"
-sha256 = "9303c771abf2acff2a96d706f69d9a82088c4770173a07cce88f0002431d887d"
+version = "0.3.15"
+sha256 = "933811cd383807da1024c6804f7edc070075d2459c36b2f6981e159f11407086"
 patch = "0001-window-apis.patch"
 
 [[crate]]
 name = "gpui-pre-linux"
-version = "0.3.11"
-sha256 = "79cac5cbd3485c1e3db8eafd5dc69019188f5cb0a39846946af772efa386f624"
+version = "0.3.15"
+sha256 = "e91cb845a791ee8ce6b8b150eb2214eda5ccbf23b84367cc366422e2269754cb"
 patch = "0002-linux-capture.patch"
 
 [[crate]]
 name = "gpui-pre-wgpu"
-version = "0.3.11"
-sha256 = "211cf352de1a0b0c9bea3f105df5572ce1d2c899389b924a888e5af36b50f93d"
+version = "0.3.15"
+sha256 = "84c135df80a9c3d2b359653561b47c2ff07658bfab0f87ca68ef2ee3ce44b696"
 patch = "0003-wgpu-damage.patch"

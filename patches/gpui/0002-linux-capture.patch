@@ -1,6 +1,6 @@
 --- a/Cargo.toml
 +++ b/Cargo.toml
-@@ -245,6 +245,7 @@
+@@ -247,6 +247,7 @@
      "xkb",
      "randr",
      "xinput",
@@ -466,7 +466,7 @@
      cursor: Cursor,
 @@ -560,6 +572,29 @@
  }
-
+ 
  impl WaylandClientState {
 +    fn publish_clipboard(&mut self) {
 +        let (Some(manager), Some(device), Some(serial)) = (
@@ -512,7 +512,7 @@
          if self.cursor_hidden_window.take().is_none() {
              return;
          }
-@@ -1070,6 +1109,8 @@
+@@ -1069,6 +1108,8 @@
              compositor_gpu,
              wl_seat: seat,
              wl_pointer: None,
@@ -521,7 +521,7 @@
              wl_keyboard: None,
              pinch_gesture: None,
              pinch_scale: 1.0,
-@@ -1132,6 +1173,7 @@
+@@ -1131,6 +1172,7 @@
              cursor_style: None,
              cursor_hidden_window: None,
              clipboard: Clipboard::new(conn.clone(), handle.clone()),
@@ -529,7 +529,7 @@
              data_offers: Vec::new(),
              primary_data_offer: None,
              cursor,
-@@ -1369,7 +1411,7 @@
+@@ -1389,7 +1431,7 @@
          state.cursor_style = Some(style);
  
          // Don't clobber the invisible cursor; restore reads back from `cursor_style`.
@@ -538,8 +538,8 @@
              return;
          }
  
-@@ -1461,28 +1503,8 @@
-
+@@ -1481,28 +1523,8 @@
+ 
      pub(crate) fn write_to_clipboard(&self, item: gpui::ClipboardItem) {
          let mut state = self.0.borrow_mut();
 -        let (Some(data_device_manager), Some(data_device)) = (
@@ -567,19 +567,19 @@
 +        state.pending_clipboard = Some(item);
 +        state.publish_clipboard();
      }
-
+ 
      pub(crate) fn read_from_primary(&self) -> Option<gpui::ClipboardItem> {
-@@ -1490,7 +1512,8 @@
+@@ -1510,7 +1532,8 @@
      }
-
+ 
      pub(crate) fn read_from_clipboard(&self) -> Option<gpui::ClipboardItem> {
 -        self.0.borrow_mut().clipboard.read()
 +        let mut state = self.0.borrow_mut();
 +        state.pending_clipboard.clone().or_else(|| state.clipboard.read())
      }
-
+ 
      pub(crate) fn active_window(&self) -> Option<AnyWindowHandle> {
-@@ -1613,6 +1636,7 @@
+@@ -1633,6 +1656,7 @@
                          log::error!("ignoring wl_seat below the required version");
                          return;
                      };
@@ -587,7 +587,7 @@
                      if let Some(wl_pointer) = state.wl_pointer.take() {
                          wl_pointer.release();
                      }
-@@ -1993,6 +2017,8 @@
+@@ -1980,6 +2004,8 @@
          {
              let client = state.get_client();
              let mut state = client.borrow_mut();
@@ -596,7 +596,7 @@
              if capabilities.contains(wl_seat::Capability::Keyboard) {
                  let keyboard = seat.get_keyboard(qh, ());
  
-@@ -2105,6 +2131,7 @@
+@@ -2092,6 +2118,7 @@
              }
              wl_keyboard::Event::Leave { surface, .. } => {
                  let keyboard_focused_window = get_window(&mut state, &surface.id());
@@ -604,17 +604,17 @@
                  state.keyboard_focused_window = None;
                  state.enter_token.take();
                  // Prevent keyboard events from repeating after opening e.g. a file chooser and closing it quickly
-@@ -2168,6 +2195,7 @@
+@@ -2155,6 +2182,7 @@
                          serial,
                          focused_surface,
                      );
 +                    state.publish_clipboard();
                  }
-
+ 
                  let focused_window = state.keyboard_focused_window.clone();
-@@ -2423,7 +2451,10 @@
-                         state.enter_token = None;
-                     }
+@@ -2408,7 +2436,10 @@
+ 
+                     state.enter_token = None;
                      state.restore_cursor_after_hide();
 -                    if let Some(style) = state.cursor_style {
 +                    if state.capture_hides_cursor() {
@@ -624,7 +624,7 @@
                          if let Some(cursor_shape_device) = &state.cursor_shape_device {
                              cursor_shape_device.set_shape(serial, to_shape(style));
                          } else {
-@@ -2536,6 +2567,7 @@
+@@ -2521,6 +2552,7 @@
                          serial,
                          focused_surface,
                      );
@@ -641,12 +641,12 @@
 -
 -/// Text mime types that we'll accept from other programs.
 -pub(crate) const ALLOWED_TEXT_MIME_TYPES: [&str; 2] = ["text/plain;charset=utf-8", "UTF8_STRING"];
-
+ 
  pub(crate) struct Clipboard {
      connection: Connection,
 @@ -96,11 +93,7 @@
      }
-
+ 
      fn read_text(&self, connection: &Connection) -> Option<ClipboardItem> {
 -        let mime_type = self.mime_types.iter().find(|&mime_type| {
 -            ALLOWED_TEXT_MIME_TYPES
@@ -659,27 +659,27 @@
              Ok(content) => content,
 @@ -153,6 +146,7 @@
      }
-
+ 
      pub fn set(&mut self, item: ClipboardItem) {
 +        self.cached_read = Some(item.clone());
          self.contents = Some(item);
      }
-
+ 
 @@ -191,10 +185,10 @@
      }
-
+ 
      pub fn read(&mut self) -> Option<ClipboardItem> {
 -        let offer = self.current_offer.as_ref()?;
          if let Some(cached) = self.cached_read.clone() {
              return Some(cached);
          }
 +        let offer = self.current_offer.as_ref()?;
-
+ 
          if offer.has_mime_type(&self.self_mime) {
              return self.contents.clone();
 --- a/src/linux/wayland/window.rs
 +++ b/src/linux/wayland/window.rs
-@@ -776,6 +776,8 @@
+@@ -775,6 +775,8 @@
      fn drop(&mut self) {
          self.0.frame_loop.set(FrameLoop::Parked);
  
@@ -688,7 +688,7 @@
          let mut state = self.0.state.borrow_mut();
          let surface_id = state.surface.id();
  
-@@ -898,6 +900,10 @@
+@@ -896,6 +898,10 @@
  }
  
  impl WaylandWindowStatePtr {
@@ -699,7 +699,7 @@
      pub fn handle(&self) -> AnyWindowHandle {
          self.state.borrow().handle
      }
-@@ -1719,6 +1725,32 @@
+@@ -1745,6 +1751,32 @@
  }
  
  impl PlatformWindow for WaylandWindow {
@@ -1165,7 +1165,7 @@
                  invisible_cursor_cache: None,
  
                  pointer_device_states,
-@@ -883,6 +888,7 @@
+@@ -887,6 +892,7 @@
          match event {
              Event::UnmapNotify(event) => {
                  let mut state = self.0.borrow_mut();
@@ -1173,7 +1173,7 @@
                  if let Some(window_ref) = state.windows.get_mut(&event.window) {
                      window_ref.is_mapped = false;
                  }
-@@ -1057,6 +1063,12 @@
+@@ -1063,6 +1069,12 @@
                      .context("X11: Failed to handle property notify")
                      .log_err();
              }
@@ -1186,7 +1186,7 @@
              Event::FocusIn(event) => {
                  let window = self.get_window(event.event)?;
                  window.set_active(true);
-@@ -1069,6 +1081,7 @@
+@@ -1075,6 +1087,7 @@
                  self.enable_ime();
              }
              Event::FocusOut(event) => {
@@ -1194,7 +1194,7 @@
                  let window = self.get_window(event.event)?;
                  window.set_active(false);
                  let mut state = self.0.borrow_mut();
-@@ -1332,6 +1345,15 @@
+@@ -1338,6 +1351,15 @@
                      None => {}
                  }
              }
@@ -1210,7 +1210,7 @@
              Event::XinputMotion(event) => {
                  let window = self.get_window(event.event)?;
                  let mut state = self.0.borrow_mut();
-@@ -1777,7 +1799,9 @@
+@@ -1783,7 +1805,9 @@
          state.cursor_styles.insert(focused_window, style);
  
          // Don't clobber the invisible cursor; restore reads back from `cursor_styles`.
@@ -1221,7 +1221,7 @@
              return;
          }
  
-@@ -1804,7 +1828,12 @@
+@@ -1810,7 +1834,12 @@
      }
  
      pub(crate) fn is_cursor_visible(&self) -> bool {
@@ -1235,7 +1235,7 @@
      }
  
      pub(crate) fn open_uri(&self, uri: &str) {
-@@ -2192,6 +2221,20 @@
+@@ -2198,6 +2227,20 @@
          let Some(hidden_window) = self.cursor_hidden_window.take() else {
              return;
          };
@@ -1258,7 +1258,7 @@
              .get(&hidden_window)
 --- a/src/linux/x11/window.rs
 +++ b/src/linux/x11/window.rs
-@@ -881,6 +881,9 @@
+@@ -886,6 +886,9 @@
  
  impl Drop for X11Window {
      fn drop(&mut self) {
@@ -1268,7 +1268,7 @@
          let mut state = self.0.state.borrow_mut();
  
          if let Some(parent) = state.parent.as_ref() {
-@@ -1385,6 +1388,60 @@
+@@ -1419,6 +1422,60 @@
  }
  
  impl PlatformWindow for X11Window {

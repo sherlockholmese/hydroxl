@@ -637,16 +637,42 @@
 +mod dma_buf;
 --- a/src/shaders.wgsl
 +++ b/src/shaders.wgsl
-@@ -1303,6 +1303,9 @@
-     let distance = quad_sdf(input.position.xy, sprite.bounds, sprite.corner_radii);
+@@ -104,6 +104,8 @@
+ const GRAYSCALE_FACTORS: vec3<f32> = vec3<f32>(0.2126, 0.7152, 0.0722);
  
-     var color = sample;
+ const SIMPLE_PRIMITIVE_FLAG: u32 = 0x80000000u;
++// Set with SIMPLE_PRIMITIVE_FLAG on poly sprites whose `pad` marks opaque pixels.
++const OPAQUE_SPRITE_FLAG: u32 = 0x40000000u;
+ 
+ struct Bounds {
+     origin: vec2<f32>,
+@@ -1440,7 +1442,8 @@
+     out.position = to_device_position_impl(clipped.position);
+     out.tile_position = to_tile_position(clipped.unit_vertex, sprite.tile);
+     let simple = !has_rounded_corners(sprite.corner_radii) && sprite.grayscale == 0u;
+-    out.sprite_id = instance_id | select(0u, SIMPLE_PRIMITIVE_FLAG, simple);
++    out.sprite_id = instance_id | select(0u, SIMPLE_PRIMITIVE_FLAG, simple)
++        | select(0u, OPAQUE_SPRITE_FLAG, simple && sprite.pad != 0u);
+     out.opacity = sprite.opacity;
+     return out;
+ }
+@@ -1449,10 +1452,16 @@
+ fn fs_poly_sprite(input: PolySpriteVarying) -> @location(0) vec4<f32> {
+     var color = textureSample(t_sprite, s_sprite, input.tile_position);
+     if ((input.sprite_id & SIMPLE_PRIMITIVE_FLAG) != 0u) {
++        if ((input.sprite_id & OPAQUE_SPRITE_FLAG) != 0u) {
++            color.a = 1.0;
++        }
+         return blend_color(color, input.opacity);
+     }
+ 
+     let sprite = load_poly_sprite(input.sprite_id);
 +    if (sprite.pad != 0u) {
 +        color.a = 1.0;
 +    }
      if (sprite.grayscale != 0u) {
-         let grayscale = dot(color.rgb, GRAYSCALE_FACTORS);
-         color = vec4<f32>(vec3<f32>(grayscale), sample.a);
+         color = vec4<f32>(vec3<f32>(dot(color.rgb, GRAYSCALE_FACTORS)), color.a);
+     }
 --- a/src/wgpu_atlas.rs
 +++ b/src/wgpu_atlas.rs
 @@ -37,6 +37,8 @@
@@ -796,7 +822,7 @@
          key: AtlasKey,
 --- a/src/wgpu_context.rs
 +++ b/src/wgpu_context.rs
-@@ -456,15 +456,25 @@
+@@ -462,15 +462,25 @@
              .using_resolution(adapter.limits())
              .using_alignment(adapter.limits());
  

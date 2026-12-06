@@ -2,7 +2,7 @@
 
 Hydroxl uses a small set of local GPUI APIs for input capture and framebuffer
 uploads. The patches target `gpui-pre`, `gpui-pre-linux`, and `gpui-pre-wgpu`
-0.3.11. Cargo resolves them from `vendor/` through `[patch.crates-io]`.
+0.3.15. Cargo resolves them from `vendor/` through `[patch.crates-io]`.
 GPUI Kit and `gpui-pre-platform` use their published sources.
 
 ## Input capture

@@ -37,7 +37,7 @@
          }
 --- a/src/platform.rs
 +++ b/src/platform.rs
-@@ -1244,6 +1244,47 @@
+@@ -1288,6 +1288,47 @@
  
  #[expect(missing_docs)]
  pub trait PlatformWindow: HasWindowHandle + HasDisplayHandle {
@@ -85,7 +85,7 @@
      fn bounds(&self) -> Bounds<Pixels>;
      fn is_maximized(&self) -> bool;
      fn window_bounds(&self) -> WindowBounds;
-@@ -1795,6 +1836,22 @@
+@@ -1885,6 +1926,22 @@
  
  #[expect(missing_docs)]
  pub trait PlatformAtlas {
@@ -108,7 +108,7 @@
      /// The builder runs with the atlas locked and must not re-enter the same atlas.
      fn get_or_insert_with<'a>(
          &self,
-@@ -1802,6 +1859,17 @@
+@@ -1892,6 +1949,17 @@
          build: &mut dyn FnMut() -> Result<Option<(Size<DevicePixels>, Cow<'a, [u8]>)>>,
      ) -> Result<Option<AtlasTile>>;
      fn remove(&self, key: &AtlasKey);
@@ -126,7 +126,7 @@
  
      #[cfg(any(test, feature = "test-support", feature = "bench-support"))]
      fn contains(&self, _key: &AtlasKey) -> bool {
-@@ -1832,6 +1900,27 @@
+@@ -1922,6 +1990,27 @@
          Self {
              tiles_by_key: FxHashMap::default(),
              backend,
@@ -156,16 +156,16 @@
  
 --- a/src/window.rs
 +++ b/src/window.rs
-@@ -1224,6 +1224,8 @@
-     is_resizable: bool,
+@@ -1239,6 +1239,8 @@
      is_minimizable: bool,
+     last_window_bounds: WindowBounds,
      sprite_atlas: Arc<dyn PlatformAtlas>,
 +    textures: std::collections::HashMap<texture::TextureId, texture::WindowTexture>,
 +    cursor_hide_mode_override: Option<CursorHideMode>,
      text_system: Rc<WindowTextSystem>,
      text_rendering_mode: Rc<Cell<TextRenderingMode>>,
      rem_size: Pixels,
-@@ -1630,6 +1632,13 @@
+@@ -1639,6 +1641,13 @@
      };
      window_bounds_ctor(Bounds::new(final_origin, base_size))
  }
@@ -179,16 +179,16 @@
  
  impl Window {
      pub(crate) fn new(
-@@ -2355,6 +2364,8 @@
-             is_resizable,
+@@ -2446,6 +2455,8 @@
              is_minimizable,
+             last_window_bounds: window_bounds,
              sprite_atlas,
 +            textures: Default::default(),
 +            cursor_hide_mode_override: None,
              text_system,
              text_rendering_mode: cx.text_rendering_mode.clone(),
              rem_size: px(16.),
-@@ -5314,6 +5325,25 @@
+@@ -5609,6 +5620,25 @@
              })?
              .expect("Callback above only returns Some");
  
@@ -214,7 +214,7 @@
          let visible_bounds_snapped = self.snap_bounds(visible_bounds);
  
          let sub_tile = if visible_bounds == image_bounds {
-@@ -5364,7 +5394,7 @@
+@@ -5659,7 +5689,7 @@
  
          self.next_frame.scene.insert_primitive(PolychromeSprite {
              order: 0,
@@ -223,7 +223,7 @@
              grayscale: grayscale.into(),
              bounds: visible_bounds_snapped,
              content_mask,
-@@ -6310,7 +6340,8 @@
+@@ -6690,7 +6720,8 @@
              keystroke = Some(key_down_event.keystroke.clone());
              if key_down_event.keystroke.key_char.is_some()
                  && matches!(
@@ -233,7 +233,7 @@
                      CursorHideMode::OnTyping | CursorHideMode::OnTypingAndAction
                  )
              {
-@@ -6746,7 +6777,10 @@
+@@ -7130,7 +7161,10 @@
          self.dispatch_action_on_node_inner(node_id, action, cx);
  
          if !cx.propagate_event
