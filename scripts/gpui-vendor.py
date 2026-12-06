@@ -20,7 +20,7 @@ import urllib.request
 
 ROOT = Path(__file__).resolve().parent.parent
 PATCHES = ROOT / "patches/gpui"
-IGNORED = {".cargo-ok", ".cargo_vcs_info.json"}
+IGNORED = {".cargo-ok", ".cargo_vcs_info.json", "Cargo.toml.orig"}
 
 
 def files(folder):
