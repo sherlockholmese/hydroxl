@@ -1,0 +1,25 @@
+virtio-gpu: keep VGA until the first scanout
+
+Triton disables the scanout during boot, before its first frame. Keep
+the VGA framebuffer visible until a VirtIO scanout replaces it.
+
+Origin: Hydroxl. utmapp/qemu 5e2b2062b fixes the same problem.
+
+--- a/hw/display/virtio-gpu-virgl.c
++++ b/hw/display/virtio-gpu-virgl.c
+@@ -586,6 +586,15 @@ static void virgl_cmd_set_scanout(VirtIOGPU *g,
+         cmd->error = VIRTIO_GPU_RESP_ERR_INVALID_SCANOUT_ID;
+         return;
+     }
++    /*
++     * Triton can disable scanout before its first frame. Preserve the VGA
++     * framebuffer until there is a VirtIO scanout to replace it.
++     */
++    if (!ss.resource_id && !g->parent_obj.enable &&
++        virtio_gpu_neptune_enabled(g->parent_obj.conf)) {
++        return;
++    }
++
+     g->parent_obj.enable = 1;
+ 
+     if (!ss.resource_id) {

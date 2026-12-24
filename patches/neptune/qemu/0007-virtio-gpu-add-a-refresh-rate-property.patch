@@ -1,0 +1,84 @@
+virtio-gpu: add a refresh_rate property
+
+SPICE and D-Bus report no refresh rate, so guests got a 75 Hz mode.
+Accept the host's rate in mHz. Unlike UTM's version, limit it to what the
+generated EDID declares, because Windows rejects a mode outside it.
+
+Origin: based on utmapp/qemu 7ebc0f66a
+
+--- a/hw/display/virtio-gpu-base.c
++++ b/hw/display/virtio-gpu-base.c
+@@ -53,6 +53,31 @@ virtio_gpu_base_fill_display_info(VirtIOGPUBase *g,
+     }
+ }
+ 
++/*
++ * SPICE and D-Bus displays report no refresh rate, so fall back to the
++ * refresh_rate property. The generated EDID declares 50 to 125 Hz and at most
++ * 160 kHz per line. Windows rejects an EDID whose preferred mode is outside
++ * those limits, so keep the fallback within them at every resolution.
++ */
++static uint32_t virtio_gpu_base_refresh_rate(VirtIOGPUBase *g, int scanout)
++{
++    uint32_t rate = g->req_state[scanout].refresh_rate;
++    uint64_t lines;
++
++    if (rate || !g->conf.refresh_rate) {
++        return rate;
++    }
++
++    /* Total lines per frame, matching generate_timings() */
++    lines = g->req_state[scanout].height;
++    lines += lines * 35 / 1000;
++    rate = MIN(g->conf.refresh_rate, 125000);
++    if (lines) {
++        rate = MIN(rate, 160000000 / lines);
++    }
++    return MAX(rate, 50000);
++}
++
+ void
+ virtio_gpu_base_generate_edid(VirtIOGPUBase *g, int scanout,
+                               struct virtio_gpu_resp_edid *edid)
+@@ -64,7 +89,7 @@ virtio_gpu_base_generate_edid(VirtIOGPUBase *g, int scanout,
+         .height_mm = g->req_state[scanout].height_mm,
+         .prefx = g->req_state[scanout].width,
+         .prefy = g->req_state[scanout].height,
+-        .refresh_rate = g->req_state[scanout].refresh_rate,
++        .refresh_rate = virtio_gpu_base_refresh_rate(g, scanout),
+     };
+ 
+     for (output_idx = 0, node = g->conf.outputs;
+@@ -225,6 +250,11 @@ virtio_gpu_base_device_realize(DeviceState *qdev,
+         }
+     }
+ 
++    if (g->conf.refresh_rate && g->conf.refresh_rate < 1000) {
++        error_setg(errp, "refresh_rate is in mHz, e.g. 60000 for 60 Hz");
++        return false;
++    }
++
+     if (virtio_gpu_virgl_enabled(g->conf)) {
+         error_setg(&g->migration_blocker, "virgl is not yet migratable");
+         if (migrate_add_blocker(&g->migration_blocker, errp) < 0) {
+--- a/include/hw/virtio/virtio-gpu.h
++++ b/include/hw/virtio/virtio-gpu.h
+@@ -147,6 +147,8 @@ struct virtio_gpu_base_conf {
+     uint32_t flags;
+     uint32_t xres;
+     uint32_t yres;
++    /* mHz, used when the display reports none */
++    uint32_t refresh_rate;
+     uint64_t hostmem;
+     VirtIOGPUOutputList *outputs;
+ };
+@@ -192,7 +194,8 @@ struct VirtIOGPUBaseClass {
+     DEFINE_PROP_BIT("edid", _state, _conf.flags, \
+                     VIRTIO_GPU_FLAG_EDID_ENABLED, true), \
+     DEFINE_PROP_UINT32("xres", _state, _conf.xres, 1280), \
+-    DEFINE_PROP_UINT32("yres", _state, _conf.yres, 800)
++    DEFINE_PROP_UINT32("yres", _state, _conf.yres, 800), \
++    DEFINE_PROP_UINT32("refresh_rate", _state, _conf.refresh_rate, 0)
+ 
+ struct VirtIOGPU {
+     VirtIOGPUBase parent_obj;

@@ -22,7 +22,7 @@ exec 9>"$work/.build.lock"
 flock 9
 
 key=$({ sha256sum "$repo/scripts/neptune-sources.txt" "$repo/scripts/build-neptune.sh" \
-            "$repo"/patches/neptune/*.patch
+            "$repo"/patches/neptune/*/*.patch
         printf '%s\n' "$prefix"
     } | sha256sum | cut -c1-16)
 build="$work/$key"
@@ -99,9 +99,12 @@ if [[ ! -f "$sources/.prepared" ]]; then
     unpack dxil-spirv-headers.tar.gz vkd3d/subprojects/dxil-spirv/third_party/spirv-headers
     unpack dxil-dxbc-src.tar.gz vkd3d/subprojects/dxil-spirv/subprojects/dxbc-spirv
     unpack dxbc-spirv-headers.tar.gz vkd3d/subprojects/dxil-spirv/subprojects/dxbc-spirv/submodules/spirv_headers
-    patch --directory "$sources/qemu" -p1 < "$repo/patches/neptune/qemu.patch"
-    patch --directory "$sources/virglrenderer" -p1 < "$repo/patches/neptune/virglrenderer-scanout.patch"
-    patch --directory "$sources/vkd3d" -p1 < "$repo/patches/neptune/vkd3d-proton-idl.patch"
+    # Each series applies in name order. A hunk that needs fuzz must be refreshed.
+    for series in "$repo"/patches/neptune/*/; do
+        for change in "$series"*.patch; do
+            patch --directory "$sources/$(basename "$series")" -p1 --fuzz=0 < "$change"
+        done
+    done
     touch "$sources/.prepared"
 fi
 

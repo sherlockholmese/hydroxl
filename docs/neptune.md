@@ -1,6 +1,6 @@
 # Bundled Neptune QEMU and Triton
 
-Hydroxl builds QEMU 11.1.4 with the Neptune device support ported from UTM. The
+Hydroxl builds QEMU 11.2.0 with the Neptune device support ported from UTM. The
 bundle includes virglrenderer, DXVK for Direct3D 11, vkd3d-proton for Direct3D 12,
 and the signed Triton v0.6 Windows drivers. Neptune carries Direct3D commands,
 and Venus carries Vulkan commands. Triton is the Windows driver. Hydroxl
@@ -50,6 +50,15 @@ system QEMU VM, choose **Use bundled** in that row, or **Switch** in the Triton
 checklist under **Hardware → Guest tools**. Resume any saved
 state and shut down the guest first. The switch keeps the VM's disks and machine
 type.
+
+## Maintain the patches
+
+Each directory in `patches/neptune` holds the patches for one component, applied
+in name order to the source pinned in `scripts/neptune-sources.txt`. Every patch
+covers one topic and starts with what it does, why, and where it came from.
+
+The build rejects a hunk whose context has changed. After updating a source,
+refresh the patch that failed. Drop a patch when upstream includes the change.
 
 ## Enable DirectX in Windows 11
 

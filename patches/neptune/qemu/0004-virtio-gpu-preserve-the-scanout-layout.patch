@@ -1,0 +1,145 @@
+virtio-gpu: preserve the scanout layout
+
+Pass on the plane offset, and the modifier when the renderer's export
+agrees with the guest's view. Report rejected and first blob scanouts.
+Needs virglrenderer/0001-export-the-scanout-layout.patch.
+
+Origin: Hydroxl
+
+--- a/hw/display/virtio-gpu-udmabuf.c
++++ b/hw/display/virtio-gpu-udmabuf.c
+@@ -165,7 +165,7 @@ virtio_gpu_create_dmabuf(struct virtio_gpu_simple_resource *res,
+                          struct virtio_gpu_framebuffer *fb,
+                          struct virtio_gpu_rect *r)
+ {
+-    uint32_t offset = 0;
++    uint32_t offset;
+     int fd;
+ 
+     if (res->dmabuf_fd < 0) {
+@@ -177,10 +177,18 @@ virtio_gpu_create_dmabuf(struct virtio_gpu_simple_resource *res,
+         return NULL;
+     }
+ 
++    /*
++     * fb->offset includes the crop within the image. Keep the base
++     * offset supplied by the guest and pass the crop separately.
++     */
++    offset = fb->offset - (uint64_t)r->y * fb->stride
++             - (uint64_t)r->x * DIV_ROUND_UP(PIXMAN_FORMAT_BPP(fb->format), 8);
++
+     return qemu_dmabuf_new(r->width, r->height,
+                            &offset, &fb->stride,
+                            r->x, r->y, fb->width, fb->height,
+                            qemu_pixman_to_drm_format(fb->format),
++                           fb->has_modifier ? fb->modifier :
+                            DRM_FORMAT_MOD_INVALID, &fd,
+                            1, true, false);
+ }
+--- a/hw/display/virtio-gpu-virgl.c
++++ b/hw/display/virtio-gpu-virgl.c
+@@ -24,6 +24,7 @@
+ #include "ui/egl-helpers.h"
+ 
+ #include <virglrenderer.h>
++#include "standard-headers/drm/drm_fourcc.h"
+ 
+ /*
+  * VIRGL_CHECK_VERSION available since libvirglrenderer 1.0.1 and was fixed
+@@ -1035,6 +1036,9 @@ static void virgl_cmd_set_scanout_blob(VirtIOGPU *g,
+         return;
+     }
+     if (res->base.dmabuf_fd < 0) {
++        if (virtio_gpu_neptune_enabled(g->parent_obj.conf)) {
++            warn_report_once("Neptune scanout resource is missing a DMA-BUF");
++        }
+         qemu_log_mask(LOG_GUEST_ERROR, "%s: resource not backed by dmabuf %d\n",
+                       __func__, ss.resource_id);
+         cmd->error = VIRTIO_GPU_RESP_ERR_UNSPEC;
+@@ -1042,10 +1046,49 @@ static void virgl_cmd_set_scanout_blob(VirtIOGPU *g,
+     }
+ 
+     if (!virtio_gpu_scanout_blob_to_fb(&fb, &ss, res->base.blob_size)) {
++        if (virtio_gpu_neptune_enabled(g->parent_obj.conf)) {
++            warn_report_once("Neptune rejected scanout layout: %ux%u format %u "
++                             "stride %u offset %u",
++                             ss.r.width, ss.r.height, ss.format,
++                             ss.strides[0], ss.offsets[0]);
++        }
+         cmd->error = VIRTIO_GPU_RESP_ERR_INVALID_PARAMETER;
+         return;
+     }
+ 
++#ifdef VIRGL_RENDERER_NEPTUNE
++    if (virtio_gpu_neptune_enabled(g->parent_obj.conf) &&
++        !ss.r.x && !ss.r.y && ss.r.width == ss.width && ss.r.height == ss.height) {
++        struct virgl_renderer_export_query query = {
++            .hdr = {
++                .stype = VIRGL_RENDERER_STRUCTURE_TYPE_EXPORT_QUERY,
++                .size = sizeof(query),
++            },
++            .in_resource_id = ss.resource_id,
++        };
++        struct virgl_renderer_resource_info info = {0};
++        uint32_t fourcc = qemu_pixman_to_drm_format(fb.format);
++
++        /* The guest supplies the scanout view. Only attach a modifier when
++         * its format and plane layout agree with the renderer's export. */
++        if (virgl_renderer_execute(&query, sizeof(query)) == 0 &&
++            query.out_num_fds == 1 && query.out_fourcc != 0 &&
++            query.out_modifier != DRM_FORMAT_MOD_INVALID &&
++            (query.out_fourcc == fourcc ||
++             (query.out_fourcc == DRM_FORMAT_ARGB8888 &&
++              fourcc == DRM_FORMAT_XRGB8888) ||
++             (query.out_fourcc == DRM_FORMAT_ABGR8888 &&
++              fourcc == DRM_FORMAT_XBGR8888)) &&
++            query.out_strides[0] == fb.stride &&
++            query.out_offsets[0] == ss.offsets[0] &&
++            virgl_renderer_resource_get_info(ss.resource_id, &info) == 0 &&
++            info.width == fb.width && info.height == fb.height) {
++            fb.has_modifier = true;
++            fb.modifier = query.out_modifier;
++        }
++    }
++#endif
++
+     g->parent_obj.enable = 1;
+     if (virtio_gpu_update_dmabuf(g, ss.scanout_id, &res->base, &fb, &ss.r)) {
+         qemu_log_mask(LOG_GUEST_ERROR, "%s: failed to update dmabuf\n",
+@@ -1055,6 +1098,17 @@ static void virgl_cmd_set_scanout_blob(VirtIOGPU *g,
+     }
+ 
+     virtio_gpu_update_scanout(g, ss.scanout_id, &res->base, &fb, &ss.r);
++    if (virtio_gpu_neptune_enabled(g->parent_obj.conf)) {
++        VirtIOGPUGL *gl = VIRTIO_GPU_GL(g);
++
++        if (!gl->neptune_logged_blob_scanout) {
++            info_report("Neptune first blob scanout: %ux%u format %u stride %u "
++                        "offset %u",
++                        ss.r.width, ss.r.height, ss.format, ss.strides[0],
++                        ss.offsets[0]);
++            gl->neptune_logged_blob_scanout = true;
++        }
++    }
+ }
+ #endif
+ 
+--- a/include/hw/virtio/virtio-gpu.h
++++ b/include/hw/virtio/virtio-gpu.h
+@@ -79,6 +79,8 @@ struct virtio_gpu_framebuffer {
+     uint32_t width, height;
+     uint32_t stride;
+     uint32_t offset;
++    bool has_modifier;
++    uint64_t modifier;
+ };
+ 
+ struct virtio_gpu_scanout {
+@@ -258,6 +260,7 @@ struct VirtIOGPUGL {
+     struct VirtIOGPU parent_obj;
+ 
+     RenderState renderer_state;
++    bool neptune_logged_blob_scanout;
+ 
+     QEMUTimer *fence_poll;
+     QEMUTimer *print_stats;

@@ -1,3 +1,11 @@
+neptune: export the scanout layout
+
+Record the plane layout of exported textures and expose it to QEMU, which
+needs it to display tiled scanouts.
+Used by qemu/0004-virtio-gpu-preserve-the-scanout-layout.patch.
+
+Origin: Hydroxl
+
 --- a/src/virgl_resource.h
 +++ b/src/virgl_resource.h
 @@ -78,6 +78,16 @@

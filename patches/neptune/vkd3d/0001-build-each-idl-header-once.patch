@@ -1,3 +1,9 @@
+build: generate each IDL header once
+
+Make the compiler and the installer depend on the same generated header.
+
+Origin: Hydroxl
+
 --- a/include/meson.build
 +++ b/include/meson.build
 @@ -18,22 +18,19 @@ vkd3d_idl = [

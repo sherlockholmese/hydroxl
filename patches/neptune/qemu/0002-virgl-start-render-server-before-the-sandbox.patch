@@ -1,0 +1,176 @@
+virgl: start the render server before the sandbox
+
+libvirt's seccomp filter denies process creation once QEMU has started.
+Launch the bundled virgl_render_server first and pass it a private socket.
+
+Origin: Hydroxl
+
+--- a/hw/display/virtio-gpu-virgl.c
++++ b/hw/display/virtio-gpu-virgl.c
+@@ -12,6 +12,7 @@
+  */
+ 
+ #include "qemu/osdep.h"
++#include "system/virgl-render-server.h"
+ #include "qemu/error-report.h"
+ #include "qemu/iov.h"
+ #include "trace.h"
+@@ -1373,6 +1374,14 @@ static int virgl_make_context_current(void *opaque, int scanout_idx,
+     return qemu_console_gl_ctx_make_current(g->parent_obj.scanout[scanout_idx].con, qctx);
+ }
+ 
++#if defined(CONFIG_LINUX) && VIRGL_VERSION_MAJOR >= 1
++static int virgl_get_render_server_fd(G_GNUC_UNUSED void *cookie,
++                                      G_GNUC_UNUSED uint32_t version)
++{
++    return qemu_virgl_render_server_take_fd();
++}
++#endif
++
+ static struct virgl_renderer_callbacks virtio_gpu_3d_cbs = {
+ #if VIRGL_VERSION_MAJOR >= 1
+     .version             = 3,
+@@ -1385,6 +1394,9 @@ static struct virgl_renderer_callbacks virtio_gpu_3d_cbs = {
+     .make_current        = virgl_make_context_current,
+ #if VIRGL_VERSION_MAJOR >= 1
+     .write_context_fence = virgl_write_context_fence,
++#ifdef CONFIG_LINUX
++    .get_server_fd       = virgl_get_render_server_fd,
++#endif
+ #endif
+ };
+ 
+--- /dev/null
++++ b/include/system/virgl-render-server.h
+@@ -0,0 +1,8 @@
++/* SPDX-License-Identifier: GPL-2.0-or-later */
++#ifndef SYSTEM_VIRGL_RENDER_SERVER_H
++#define SYSTEM_VIRGL_RENDER_SERVER_H
++
++/* Returns the private, pre-sandbox renderer connection and transfers ownership. */
++int qemu_virgl_render_server_take_fd(void);
++
++#endif
+--- a/system/vl.c
++++ b/system/vl.c
+@@ -34,6 +34,7 @@
+ #include "hw/core/qdev-properties.h"
+ #include "qapi/compat-policy.h"
+ #include "qapi/error.h"
++#include "qapi/util.h"
+ #include "qobject/qdict.h"
+ #include "qobject/qstring.h"
+ #include "qobject/qjson.h"
+@@ -46,6 +47,7 @@
+ #include "system/runstate.h"
+ #include "system/runstate-action.h"
+ #include "system/seccomp.h"
++#include "system/virgl-render-server.h"
+ #include "system/tcg.h"
+ #include "system/xen.h"
+ 
+@@ -2605,6 +2607,91 @@ static int process_runstate_actions(void *opaque, QemuOpts *opts, Error **errp)
+     return 0;
+ }
+ 
++#ifdef CONFIG_LINUX
++static int virgl_render_server_fd = -1;
++
++int qemu_virgl_render_server_take_fd(void)
++{
++    int fd = virgl_render_server_fd;
++
++    virgl_render_server_fd = -1;
++    return fd;
++}
++
++static bool virgl_uses_render_server(const char *driver)
++{
++    return driver &&
++        (g_str_has_prefix(driver, "virtio-vga-gl") ||
++         g_str_has_prefix(driver, "virtio-gpu-gl"));
++}
++
++static bool virgl_render_option_enabled(QemuOpts *opts, const char *key)
++{
++    const char *value = qemu_opt_get(opts, key);
++    bool enabled = false;
++
++    return value && qapi_bool_parse(key, value, &enabled, NULL) && enabled;
++}
++
++static int virgl_render_server_option(void *opaque, QemuOpts *opts,
++                                       Error **errp)
++{
++    return virgl_uses_render_server(qemu_opt_get(opts, "driver")) &&
++           (virgl_render_option_enabled(opts, "neptune") ||
++            virgl_render_option_enabled(opts, "venus"));
++}
++
++static bool virgl_render_server_requested(void)
++{
++    DeviceOption *opt;
++
++    if (qemu_opts_foreach(qemu_find_opts("device"), virgl_render_server_option,
++                          NULL, NULL)) {
++        return true;
++    }
++    QTAILQ_FOREACH(opt, &device_opts, next) {
++        if (virgl_uses_render_server(qdict_get_try_str(opt->opts, "driver")) &&
++            (qdict_get_try_bool(opt->opts, "neptune", false) ||
++             qdict_get_try_bool(opt->opts, "venus", false))) {
++            return true;
++        }
++    }
++    return false;
++}
++
++static void virgl_prepare_render_server(Error **errp)
++{
++    g_autofree char *path =
++        get_relocated_path(CONFIG_QEMU_HELPERDIR "/virgl_render_server");
++    const gchar *argv[] = { path, "--socket-fd", "3", NULL };
++    const gint server_socket = 3;
++    g_autoptr(GError) gerror = NULL;
++    int fds[2];
++
++    /* libvirt denies process creation after QEMU starts its seccomp filter.
++     * Start the fixed, bundled helper now and give it only its private socket.
++     * The server exits when QEMU closes this connection. */
++    if (qemu_socketpair(AF_UNIX, SOCK_SEQPACKET, 0, fds) < 0) {
++        error_setg_errno(errp, errno, "could not create the VirGL render socket");
++        return;
++    }
++    G_GNUC_BEGIN_IGNORE_DEPRECATIONS
++    if (!g_spawn_async_with_pipes_and_fds(NULL, argv, NULL,
++                                         G_SPAWN_STDOUT_TO_DEV_NULL,
++                                         NULL, NULL, -1, -1, -1, &fds[1],
++                                         &server_socket, 1, NULL, NULL, NULL,
++                                         NULL, &gerror)) {
++        close(fds[0]);
++        error_setg(errp, "could not start the VirGL render server: %s",
++                   gerror->message);
++    } else {
++        virgl_render_server_fd = fds[0];
++    }
++    G_GNUC_END_IGNORE_DEPRECATIONS
++    close(fds[1]);
++}
++#endif
++
+ static void qemu_process_early_options(void)
+ {
+     qemu_opts_foreach(qemu_find_opts("name"),
+@@ -2612,6 +2699,12 @@ static void qemu_process_early_options(void)
+ 
+     object_option_foreach_add(object_create_pre_sandbox);
+ 
++#ifdef CONFIG_LINUX
++    if (virgl_render_server_requested()) {
++        virgl_prepare_render_server(&error_fatal);
++    }
++#endif
++
+ #ifdef CONFIG_SECCOMP
+     QemuOptsList *olist = qemu_find_opts_err("sandbox", NULL);
+     if (olist) {
