@@ -88,6 +88,11 @@ Windows SPICE scanouts as they arrive and can use Vulkan for compatible buffers
 whose layout Neptune reports explicitly. The EGL readback path remains available
 for other buffers or hosts without Vulkan DMA-BUF import.
 
+Starting a 3D VM from Hydroxl on Wayland gives the guest the refresh rate of the
+display showing the library window. QEMU lowers the rate at large guest
+resolutions, to about 80 Hz at 3072x1920, because Windows rejects a monitor
+description whose preferred mode exceeds the limits QEMU declares.
+
 The Linux host needs
 a Vulkan GPU, an EGL render node accessible to QEMU, and access to
 `/dev/udmabuf` for shared buffers. Hydroxl leaves the guest's Secure Boot and

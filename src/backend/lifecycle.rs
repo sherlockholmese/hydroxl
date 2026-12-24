@@ -5,7 +5,13 @@ use anyhow::{Result, bail};
 use std::time::{Duration, Instant};
 
 /// Prepare the selected viewer's local display when starting a guest.
-pub fn action(connection: Connection, id: &str, action: Action, prefer_spice: bool) -> Result<()> {
+pub fn action(
+    connection: Connection,
+    id: &str,
+    action: Action,
+    prefer_spice: bool,
+    host_refresh: Option<u32>,
+) -> Result<()> {
     let (command, expected) = match action {
         Action::Display => bail!("Open the display from the machine library."),
         Action::Start => {
@@ -15,6 +21,12 @@ pub fn action(connection: Connection, id: &str, action: Action, prefer_spice: bo
                     let info = virsh(connection, &["dominfo", id])?;
                     if has_managed_save(&info) {
                         return Ok(());
+                    }
+                    // Independent of the viewer: a stale property can stop the guest starting.
+                    if let Err(error) =
+                        super::gpu::prepare_refresh_rate(connection, id, host_refresh)
+                    {
+                        eprintln!("Could not set the guest refresh rate: {error:#}");
                     }
                     if prefer_spice {
                         super::spice::prepare(connection, id)

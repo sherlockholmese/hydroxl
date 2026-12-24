@@ -10,15 +10,24 @@ use crate::{
 };
 use std::{sync::mpsc, time::Instant};
 
+/// Host facts a job needs, sampled on the main thread when it begins.
+#[derive(Clone, Copy)]
+pub(super) struct Host {
+    pub(super) connection: Connection,
+    /// The library window's display, in millihertz.
+    pub(super) refresh_rate: Option<u32>,
+}
+
 pub(super) fn run(
     job: Job,
-    c: Connection,
+    host: Host,
     selected: Option<String>,
     mut previous: Vec<Machine>,
     need_architectures: bool,
     progress: backend::progress::Reporter,
     tx: mpsc::Sender<JobEvent>,
 ) {
+    let c = host.connection;
     let refresh = matches!(job, Job::Refresh);
     let importing = matches!(&job, Job::Import(..) | Job::Appliance(_));
     let label = job.label();
@@ -44,7 +53,9 @@ pub(super) fn run(
     let outcome = match job {
         Job::Refresh | Job::Icon(..) => Ok(()),
         Job::Network(net) => backend::network::create(c, &net),
-        Job::Action(m, action, _) => backend::action(c, &m.id, action, m.spice_viewer),
+        Job::Action(m, action, _) => {
+            backend::action(c, &m.id, action, m.spice_viewer, host.refresh_rate)
+        }
         Job::Create(spec) => backend::create(c, &spec, &progress),
         Job::Import(path, qemu_build, hardware) => backend::import(c, &path, qemu_build, hardware),
         Job::ConvertDisk {

@@ -50,6 +50,8 @@ pub struct Workspace {
     pub(crate) share_os: Option<crate::operations::GuestOs>,
     /// Architectures libvirt can run on this host, read once per connection.
     pub(crate) architectures: Vec<String>,
+    /// The refresh rate of this window's display, in millihertz.
+    pub(crate) host_refresh: Option<u32>,
     /// The machine pane is wide enough for two Hardware columns. Set each render.
     pub(crate) wide: bool,
     /// Hardware category shown beside the category list; its highlight slides between

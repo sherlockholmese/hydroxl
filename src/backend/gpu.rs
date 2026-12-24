@@ -1,4 +1,6 @@
 //! Discover 3D VirtIO GPU properties on the emulator used to start a domain.
+use super::{Connection, virsh};
+use anyhow::{Context, Result};
 use std::{
     collections::HashMap,
     path::{Path, PathBuf},
@@ -10,7 +12,12 @@ use std::{
 pub struct GpuFeatures {
     pub venus: bool,
     pub neptune: bool,
+    pub refresh_rate: bool,
 }
+
+pub(crate) const QEMU_NS: &str = "http://libvirt.org/schemas/domain/qemu/1.0";
+/// libvirt's alias for the first video device, which carries the 3D renderer.
+pub(crate) const VIDEO_ALIAS: &str = "video0";
 
 /// Size of the window guest blob resources are mapped through, as UTM sets it.
 pub const HOSTMEM_BYTES: u64 = 8 << 30;
@@ -37,7 +44,78 @@ pub(crate) fn parse(help: &str) -> GpuFeatures {
     GpuFeatures {
         venus: has("venus"),
         neptune: has("neptune"),
+        refresh_rate: has("refresh_rate"),
     }
+}
+
+/// Give a 3D guest the host display's refresh rate, which SPICE and D-Bus cannot report.
+pub(super) fn prepare_refresh_rate(
+    connection: Connection,
+    id: &str,
+    millihertz: Option<u32>,
+) -> Result<()> {
+    let xml = virsh(connection, &["dumpxml", id, "--inactive"])?;
+    let doc = roxmltree::Document::parse(&xml)?;
+    let root = doc.root_element();
+    if video_properties(root).is_none() {
+        return Ok(());
+    }
+    let arch = super::qemu::domain_arch(root).unwrap_or("x86_64");
+    let supported = gpu_features(arch, super::qemu::domain_emulator(root)).refresh_rate;
+    match with_refresh_rate(&xml, millihertz, supported)? {
+        Some(updated) => super::define_xml(connection, &updated),
+        None => Ok(()),
+    }
+}
+
+/// The frontend properties Hydroxl sets on the primary video device of a 3D machine.
+fn video_properties<'a, 'input>(
+    root: roxmltree::Node<'a, 'input>,
+) -> Option<roxmltree::Node<'a, 'input>> {
+    let child = |node: roxmltree::Node<'a, 'input>, name: &str, alias: Option<&str>| {
+        node.children().find(|n| {
+            n.has_tag_name((QEMU_NS, name)) && (alias.is_none() || n.attribute("alias") == alias)
+        })
+    };
+    let device = child(child(root, "override", None)?, "device", Some(VIDEO_ALIAS))?;
+    child(device, "frontend", None).filter(|node| node.has_children())
+}
+
+/// Returns the edited domain, or `None` when it is already correct. An unknown rate keeps
+/// the last one, and an emulator without the property must not receive it.
+fn with_refresh_rate(
+    xml: &str,
+    millihertz: Option<u32>,
+    supported: bool,
+) -> Result<Option<String>> {
+    let doc = roxmltree::Document::parse(xml)?;
+    let Some(frontend) = video_properties(doc.root_element()) else {
+        return Ok(None);
+    };
+    let current = frontend.children().find(|n| {
+        n.has_tag_name((QEMU_NS, "property")) && n.attribute("name") == Some("refresh_rate")
+    });
+    let mut updated = xml.to_owned();
+    match (current, millihertz.filter(|_| supported)) {
+        (Some(node), _) if !supported => updated.replace_range(node.range(), ""),
+        (Some(node), Some(rate)) => {
+            let value = node.attribute_node("value").context("Invalid refresh rate property.")?;
+            if value.value() == rate.to_string() {
+                return Ok(None);
+            }
+            updated.replace_range(value.range_value(), &rate.to_string());
+        }
+        (None, Some(rate)) => {
+            let first = frontend.first_element_child().context("Invalid video properties.")?;
+            let prefix = doc.root_element().lookup_prefix(QEMU_NS).unwrap_or("qemu");
+            updated.insert_str(
+                first.range().start,
+                &format!("<{prefix}:property name='refresh_rate' type='unsigned' value='{rate}'/>"),
+            );
+        }
+        (_, None) => return Ok(None),
+    }
+    Ok(Some(updated))
 }
 
 pub fn gpu_features(arch: &str, emulator: Option<&str>) -> GpuFeatures {
@@ -81,17 +159,59 @@ mod tests {
             parse(help),
             GpuFeatures {
                 venus: true,
-                neptune: false
+                neptune: false,
+                refresh_rate: false
             }
         );
-        let help = format!("{help}  neptune=<bool>         - on/off (default: off)\n");
+        let help = format!(
+            "{help}  neptune=<bool>         - on/off (default: off)\n  \
+                            refresh_rate=<uint32>  - (default: 0)\n"
+        );
         assert_eq!(
             parse(&help),
             GpuFeatures {
                 venus: true,
-                neptune: true
+                neptune: true,
+                refresh_rate: true
             }
         );
         assert_eq!(parse("  context_init=<bool>\n"), GpuFeatures::default());
+    }
+
+    #[test]
+    fn the_refresh_rate_follows_the_host_display_and_emulator() -> Result<()> {
+        let xml = format!(
+            "<domain xmlns:qemu='{QEMU_NS}'><devices/><qemu:override>\
+             <qemu:device alias='net0'><qemu:frontend>\
+             <qemu:property name='refresh_rate' type='unsigned' value='1'/>\
+             </qemu:frontend></qemu:device>\
+             <qemu:device alias='video0'><qemu:frontend>\
+             <qemu:property name='neptune' type='bool' value='true'/>\
+             </qemu:frontend></qemu:device></qemu:override></domain>"
+        );
+        let video_rate = |xml: &str| -> Result<Option<String>> {
+            let doc = roxmltree::Document::parse(xml)?;
+            let properties = video_properties(doc.root_element()).context("no properties")?;
+            assert!(properties.children().any(|n| n.attribute("name") == Some("neptune")));
+            assert!(xml.contains("value='1'"));
+            Ok(properties
+                .children()
+                .find(|n| n.attribute("name") == Some("refresh_rate"))
+                .and_then(|n| n.attribute("value"))
+                .map(str::to_owned))
+        };
+        let sixty = with_refresh_rate(&xml, Some(59_940), true)?.context("unchanged")?;
+        assert_eq!(video_rate(&sixty)?.as_deref(), Some("59940"));
+        assert_eq!(with_refresh_rate(&sixty, Some(59_940), true)?, None);
+        // The display is not always known, for example under X11.
+        assert_eq!(with_refresh_rate(&sixty, None, true)?, None);
+        let faster = with_refresh_rate(&sixty, Some(120_000), true)?.context("unchanged")?;
+        assert_eq!(video_rate(&faster)?.as_deref(), Some("120000"));
+        // QEMU refuses to start with a property it does not know.
+        let stock = with_refresh_rate(&faster, Some(120_000), false)?.context("unchanged")?;
+        assert_eq!(video_rate(&stock)?, None);
+        assert_eq!(with_refresh_rate(&stock, Some(120_000), false)?, None);
+        assert_eq!(with_refresh_rate("<domain><devices/></domain>", Some(60_000), true)?, None);
+        Ok(())
     }
 }

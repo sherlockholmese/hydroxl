@@ -63,6 +63,7 @@ impl Workspace {
             hardware_section: crate::theme::motion::Slide::at(0),
             save_bar: crate::theme::motion::Presence::new(false),
             pane_swapped: None,
+            host_refresh: None,
             architectures: if demo {
                 vec!["x86_64".into(), "i686".into(), "aarch64".into(), "riscv64".into()]
             } else {

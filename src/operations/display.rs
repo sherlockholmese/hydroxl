@@ -1,12 +1,9 @@
 use super::support::{append_child, editable, esc, replace_child};
 use super::{DisplaySettings, GuestOs, sharing::with_shared_memory};
-use crate::backend::{self, Connection, Machine};
+use crate::backend::{self, Connection, Machine, QEMU_NS, VIDEO_ALIAS};
 use anyhow::{Context, Result, bail};
 
-const QEMU_NS: &str = "http://libvirt.org/schemas/domain/qemu/1.0";
 const DISPLAY_NS: &str = "https://hydroxl.dev/libvirt/display/1";
-/// libvirt's alias for the first video device, which carries the 3D renderer.
-const VIDEO_ALIAS: &str = "video0";
 
 /// Replaces the QEMU device properties Hydroxl sets on the primary video device.
 /// Other overrides and command-line arguments are left alone.

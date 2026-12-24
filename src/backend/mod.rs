@@ -25,6 +25,7 @@ pub(crate) use display::{DisplayTarget, SpiceOptions, display_target, is_peer_db
 pub use gpu::{
     HOSTMEM_BYTES, NEPTUNE_HOST_MISSING, TRITON_ARCH_UNSUPPORTED, gpu_features, triton_arch,
 };
+pub(crate) use gpu::{QEMU_NS, VIDEO_ALIAS};
 pub(crate) use hardware::MEMORY_MIB;
 pub use hardware::{Topology, configure, nested_host_feature};
 pub(crate) use library::{MachineList, MachineStatuses, machines};

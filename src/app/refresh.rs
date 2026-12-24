@@ -46,7 +46,10 @@ impl Workspace {
             Job::Action(_, _, source) => Some(*source),
             _ => None,
         };
-        let c = self.preferences.connection;
+        let host = super::worker::Host {
+            connection: self.preferences.connection,
+            refresh_rate: self.host_refresh,
+        };
         let hardware_save = match &job {
             Job::Operation(machine, Operation::Sequence(_)) => Some(machine.id.clone()),
             _ => None,
@@ -75,7 +78,7 @@ impl Workspace {
         let progress = reporter.clone();
         let start_failure = tx.clone();
         let worker = std::thread::Builder::new().name("hydroxl-job".into()).spawn(move || {
-            super::worker::run(job, c, selected, previous, need_architectures, progress, tx);
+            super::worker::run(job, host, selected, previous, need_architectures, progress, tx);
         });
         if let Err(error) = worker {
             eprintln!("Could not start background work ({label}): {error}");
@@ -113,6 +116,9 @@ impl Workspace {
     }
 
     pub(crate) fn poll(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.host_refresh = window
+            .refresh_interval(cx)
+            .map(|interval| (1000. / interval.as_secs_f64()).round() as u32);
         // Test hook: open the selected machine's display once the library has loaded.
         if self.loaded
             && std::env::var_os("HYDROXL_OPEN_DISPLAY").is_some()

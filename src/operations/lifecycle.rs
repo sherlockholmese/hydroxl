@@ -37,9 +37,9 @@ pub(super) fn apply_reboot(c: Connection, machine: &Machine) -> Result<()> {
                 std::thread::sleep(std::time::Duration::from_secs(2));
                 match backend::virsh(c, &["domstate", &id]).as_deref().map(str::trim) {
                     Ok("shut off") => {
-                        if let Err(error) =
-                            backend::action(c, &id, crate::backend::Action::Start, prefer_spice)
-                        {
+                        // No host rate here, so the guest keeps the one from its last start.
+                        let start = crate::backend::Action::Start;
+                        if let Err(error) = backend::action(c, &id, start, prefer_spice, None) {
                             eprintln!("Could not start the machine after restart: {error:#}");
                         }
                         return;
