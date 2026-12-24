@@ -1,0 +1,32 @@
+d3d11: match MSAA support across R32G32B32 formats
+
+Works around D3D11CreateDevice failing with 0x887A0020 on Intel hosts.
+
+Origin: Hydroxl, from the report in utmapp/viogpu-wddm issue 14
+
+--- a/src/d3d11/d3d11_device.cpp
++++ b/src/d3d11/d3d11_device.cpp
+@@ -2477,7 +2477,22 @@
+ 
+       auto limits = m_dxvkDevice->getFormatLimits(formatQuery);
+ 
+-      if (limits && limits->sampleCounts > VK_SAMPLE_COUNT_1_BIT) {
++      bool multisample = limits && limits->sampleCounts > VK_SAMPLE_COUNT_1_BIT;
++
++      // Microsoft's D3D11 runtime fails device creation unless the formats in a
++      // typeless group agree on multisampling. Intel's Vulkan driver supports it
++      // for R32G32B32_FLOAT and not for the integer formats.
++      if (multisample && Format == DXGI_FORMAT_R32G32B32_FLOAT) {
++        for (VkFormat sibling : { VK_FORMAT_R32G32B32_UINT, VK_FORMAT_R32G32B32_SINT }) {
++          formatQuery.format = sibling;
++          auto siblingLimits = m_dxvkDevice->getFormatLimits(formatQuery);
++          multisample &= siblingLimits && siblingLimits->sampleCounts > VK_SAMPLE_COUNT_1_BIT;
++        }
++
++        formatQuery.format = fmtMapping.Format;
++      }
++
++      if (multisample) {
+         flags1 |= D3D11_FORMAT_SUPPORT_MULTISAMPLE_RENDERTARGET
+                |  D3D11_FORMAT_SUPPORT_MULTISAMPLE_RESOLVE
+                |  D3D11_FORMAT_SUPPORT_MULTISAMPLE_LOAD;
